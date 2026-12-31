@@ -8,11 +8,11 @@ const zlib = require("zlib");
 const { pipeline } = require("stream/promises");
 const protocol = require("./protocol");
 
-const DEFAULT_PAYLOAD_SIZE = 2000;
+const DEFAULT_PAYLOAD_SIZE = 1500;
 const MIN_PAYLOAD = 300;
-// QR V40 + ECC L 二进制容量约 2953 字节；packet 经 base64 膨胀 4/3，
-// 故 (HEADER16 + payload) * 4 / 3 <= 2953 => payload <= ~2198
-const MAX_PAYLOAD = 2200;
+// QR V40 + ECC M 二进制容量约 2331 字节；packet 经 base64 膨胀 4/3，
+// 故 (HEADER16 + payload) * 4 / 3 <= 2331 => payload <= ~1732
+const MAX_PAYLOAD = 1700;
 const isDev = process.env.NODE_ENV === "development";
 
 let mainWindow = null;

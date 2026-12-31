@@ -9,7 +9,7 @@ export async function renderQRCode(
   await QRCode.toCanvas(canvas, text, {
     width: size,
     margin: 1,
-    errorCorrectionLevel: "L", // 最低纠错 => 最大数据容量
+    errorCorrectionLevel: "M", // 中等纠错(15%) => 提升摄像头识别成功率（屏幕反光/对焦/摩尔纹）
     color: { dark: "#0b0d12", light: "#ffffff" },
   });
 }

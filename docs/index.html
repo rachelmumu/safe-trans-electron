@@ -62,6 +62,8 @@
   .pbar { height: 10px; background: rgba(255,255,255,0.08); border-radius: 6px; overflow: hidden; }
   .pfill { height: 100%; width: 0%; background: linear-gradient(90deg, #4f8cff, #6f5cff); transition: width 0.25s; }
   .status-line { margin-top: 8px; font-size: 12px; color: #8b90a5; min-height: 16px; }
+  .debug-line { margin-top: 4px; font-size: 11px; color: #6b7180; min-height: 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .debug-line.fail { color: #fca5a5; }
 
   /* 开始遮罩 / 完成遮罩 */
   .overlay {
@@ -101,6 +103,7 @@
     </div>
     <div class="pbar"><div class="pfill" id="pfill"></div></div>
     <div class="status-line" id="statusLine">将发送方二维码对准取景框</div>
+    <div class="debug-line" id="debugLine">扫描 0 · 失败 0 · 最近 #-</div>
   </div>
 
   <!-- 开始遮罩 -->
@@ -230,10 +233,19 @@ async function sha256Hex(blob) {
 /* ===================== 接收状态机 ===================== */
 let session = null;
 let finishing = false;
+let scanCount = 0;
+let failCount = 0;
+let lastSeen = -1;
+let lastLen = 0;
 
 function resetSession() {
   session = null;
   finishing = false;
+  scanCount = 0;
+  failCount = 0;
+  lastSeen = -1;
+  lastLen = 0;
+  if (typeof updateDebug === "function") updateDebug();
 }
 
 function onPacket(pkt) {
@@ -329,6 +341,12 @@ function updateProgress() {
 }
 
 function setStatus(t) { $("statusLine").textContent = t; }
+function updateDebug() {
+  const el = $("debugLine");
+  if (!el) return;
+  el.textContent = "扫描 " + scanCount + " · 失败 " + failCount + " · 最近 #" + (lastSeen < 0 ? "-" : lastSeen) + " (" + lastLen + "字)";
+  el.classList.toggle("fail", failCount > 0);
+}
 
 function showDone(size, name) {
   $("doneTitle").textContent = "接收完成 ✅";
@@ -373,6 +391,7 @@ async function startScan() {
   video.srcObject = stream;
   await video.play();
   $("startOverlay").classList.add("hidden");
+  $("panel").classList.remove("hidden");
   $("liveDot").className = "dot live";
   $("liveText").textContent = "扫描中";
   scanning = true;
@@ -396,13 +415,18 @@ function tick() {
     if (canvas.width !== cw) { canvas.width = cw; canvas.height = ch; }
     ctx.drawImage(video, 0, 0, cw, ch);
     const img = ctx.getImageData(0, 0, cw, ch);
-    const code = jsQR(img.data, cw, ch, { inversionAttempts: "dontInvert" });
+    const code = jsQR(img.data, cw, ch, { inversionAttempts: "attemptBoth" });
     if (code && code.data) {
+      scanCount++;
+      lastLen = code.data.length;
+      let pkt = null;
       try {
         const bytes = base64ToBytes(code.data);
-        const pkt = decodePacket(bytes);
-        if (pkt) onPacket(pkt);
-      } catch (e) { /* 非协议二维码，忽略 */ }
+        pkt = decodePacket(bytes);
+      } catch (e) { pkt = null; }
+      if (pkt) { lastSeen = pkt.index; onPacket(pkt); }
+      else { failCount++; }
+      updateDebug();
     }
   }
   scanRaf = requestAnimationFrame(tick);

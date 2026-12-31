@@ -22,6 +22,10 @@ const saving = ref(false);
 const savedPath = ref("");
 const errorMsg = ref("");
 const lastChunk = ref(0);
+const scanCount = ref(0);
+const failCount = ref(0);
+const lastSeen = ref(-1);
+const lastLen = ref(0);
 
 const scanner = new QRScanner();
 const received = new Set<number>();
@@ -40,6 +44,10 @@ async function startScan() {
   totalChunks.value = 0;
   fileName.value = "";
   fileSize.value = 0;
+  scanCount.value = 0;
+  failCount.value = 0;
+  lastSeen.value = -1;
+  lastLen.value = 0;
   if (!receiveId.value) {
     receiveId.value = await api.initReceive();
   }
@@ -58,14 +66,21 @@ function pause() {
 }
 
 async function onResult(text: string) {
-  if (done.value || writing) return;
+  scanCount.value++;
+  lastLen.value = text.length;
   let pkt;
   try {
     pkt = decodePacket(base64ToBytes(text));
   } catch {
+    failCount.value++;
     return;
   }
-  if (!pkt) return;
+  if (!pkt) {
+    failCount.value++;
+    return;
+  }
+  lastSeen.value = pkt.chunkIndex;
+  if (done.value || writing) return;
   if (received.has(pkt.chunkIndex)) return; // 去重，避免重复写盘
   writing = true;
   try {
@@ -126,6 +141,10 @@ function reset() {
   fileSize.value = 0;
   savedPath.value = "";
   errorMsg.value = "";
+  scanCount.value = 0;
+  failCount.value = 0;
+  lastSeen.value = -1;
+  lastLen.value = 0;
 }
 
 onBeforeUnmount(() => {
@@ -193,6 +212,10 @@ onBeforeUnmount(() => {
             <div class="file-line">
               <span class="lbl">最近</span>
               <span class="val">#{{ lastChunk }}</span>
+            </div>
+            <div class="file-line">
+              <span class="lbl">扫描诊断</span>
+              <span class="val" :class="{ fail: failCount > 0 }">扫描{{ scanCount }} · 解析失败{{ failCount }} · 最近#{{ lastSeen }}({{ lastLen }}字)</span>
             </div>
           </template>
 
@@ -301,6 +324,9 @@ onBeforeUnmount(() => {
   color: #e6e8ec;
   word-break: break-all;
   text-align: right;
+}
+.file-line .val.fail {
+  color: #fca5a5;
 }
 .progress-bar {
   height: 10px;

@@ -20,7 +20,7 @@ const manifestId = ref("");
 const currentIndex = ref(0);
 const playing = ref(false);
 const fps = ref(10);
-const payloadSize = ref(2000);
+const payloadSize = ref(1500);
 const preparing = ref(false);
 const fullscreen = ref(false);
 const errorMsg = ref("");
@@ -53,6 +53,7 @@ async function renderCurrent() {
     }
   } catch (e) {
     console.error(e);
+    errorMsg.value = "渲染分片 #" + currentIndex.value + " 失败：" + String(e);
   }
 }
 
@@ -241,7 +242,7 @@ onBeforeUnmount(() => {
             <input
               type="range"
               min="300"
-              max="2200"
+              max="1700"
               step="100"
               v-model.number="payloadSize"
               @change="onPayloadSizeChange"
