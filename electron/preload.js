@@ -4,7 +4,8 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("api", {
   // 发送方
   selectFile: () => ipcRenderer.invoke("select-file"),
-  prepareSend: (path) => ipcRenderer.invoke("prepare-send", path),
+  prepareSend: (path, payloadSize) =>
+    ipcRenderer.invoke("prepare-send", path, payloadSize),
   getSendChunk: (id, index) => ipcRenderer.invoke("get-send-chunk", id, index),
   releaseSend: (id) => ipcRenderer.invoke("release-send", id),
   // 接收方

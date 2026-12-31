@@ -8,7 +8,11 @@ const zlib = require("zlib");
 const { pipeline } = require("stream/promises");
 const protocol = require("./protocol");
 
-const PAYLOAD_SIZE = 2000;
+const DEFAULT_chunkSize = 2000;
+const MIN_PAYLOAD = 300;
+// QR V40 + ECC L 二进制容量约 2953 字节；packet 经 base64 膨胀 4/3，
+// 故 (HEADER16 + payload) * 4 / 3 <= 2953 => payload <= ~2198
+const MAX_PAYLOAD = 2200;
 const isDev = process.env.NODE_ENV === "development";
 
 let mainWindow = null;
@@ -86,7 +90,11 @@ ipcMain.handle("select-file", async () => {
   return r.filePaths[0];
 });
 
-ipcMain.handle("prepare-send", async (_e, filePath) => {
+ipcMain.handle("prepare-send", async (_e, filePath, payloadSize) => {
+  const chunkSize = Math.min(
+    MAX_PAYLOAD,
+    Math.max(MIN_PAYLOAD, Number(payloadSize) || DEFAULT_chunkSize)
+  );
   const { hash, size } = await sha256File(filePath);
   const id = newId();
   const dir = sessionDir(id);
@@ -109,7 +117,7 @@ ipcMain.handle("prepare-send", async (_e, filePath) => {
   const outFd = fs.openSync(chunksBin, "w");
   const idxFd = fs.openSync(chunksIdx, "w");
 
-  const dataChunks = Math.ceil(compressedSize / PAYLOAD_SIZE);
+  const dataChunks = Math.ceil(compressedSize / chunkSize);
   const totalChunks = dataChunks + 1;
 
   let offset = 0;
@@ -130,14 +138,14 @@ ipcMain.handle("prepare-send", async (_e, filePath) => {
   writePacket(0, metaPayload);
 
   // 数据块 chunk 1..N
-  const reader = fs.createReadStream(dataBin, { highWaterMark: PAYLOAD_SIZE });
+  const reader = fs.createReadStream(dataBin, { highWaterMark: chunkSize });
   let chunkIndex = 1;
   let carry = Buffer.alloc(0);
   for await (const chunk of reader) {
     carry = Buffer.concat([carry, chunk]);
-    while (carry.length >= PAYLOAD_SIZE) {
-      writePacket(chunkIndex, carry.subarray(0, PAYLOAD_SIZE));
-      carry = carry.subarray(PAYLOAD_SIZE);
+    while (carry.length >= chunkSize) {
+      writePacket(chunkIndex, carry.subarray(0, chunkSize));
+      carry = carry.subarray(chunkSize);
       chunkIndex++;
     }
   }

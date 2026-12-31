@@ -17,7 +17,7 @@ export interface ReceiveResult {
 
 export interface SafeTransAPI {
   selectFile: () => Promise<string | null>;
-  prepareSend: (path: string) => Promise<SendManifest>;
+  prepareSend: (path: string, payloadSize: number) => Promise<SendManifest>;
   getSendChunk: (id: string, index: number) => Promise<string>;
   releaseSend: (id: string) => Promise<void>;
   initReceive: () => Promise<string>;

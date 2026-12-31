@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onBeforeUnmount } from "vue";
+import { ref, computed, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { api } from "../api";
 import { renderQRCode } from "../qr/generator";
 import {
@@ -9,7 +9,9 @@ import {
 } from "../store/transfer";
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
+const fsCanvasRef = ref<HTMLCanvasElement | null>(null);
 
+const filePath = ref("");
 const fileName = ref("");
 const fileSize = ref(0);
 const compressedSize = ref(0);
@@ -18,7 +20,9 @@ const manifestId = ref("");
 const currentIndex = ref(0);
 const playing = ref(false);
 const fps = ref(10);
+const payloadSize = ref(2000);
 const preparing = ref(false);
+const fullscreen = ref(false);
 const errorMsg = ref("");
 
 let timer: number | null = null;
@@ -29,13 +33,31 @@ const progress = computed(() =>
 );
 const eta = computed(() => formatDuration(estimateSeconds(totalChunks.value, fps.value)));
 
-async function pickFile() {
-  errorMsg.value = "";
-  const selected = await api.selectFile();
-  if (!selected) return;
+async function renderCurrent() {
+  if (!manifestId.value) return;
+  try {
+    const b64 = await api.getSendChunk(manifestId.value, currentIndex.value);
+    if (fullscreen.value && fsCanvasRef.value) {
+      const px = Math.min(window.innerWidth, window.innerHeight) - 80;
+      await renderQRCode(fsCanvasRef.value, b64, Math.max(420, px));
+    } else if (canvasRef.value) {
+      await renderQRCode(canvasRef.value, b64, 380);
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function doPrepare(path: string) {
+  if (manifestId.value) {
+    api.releaseSend(manifestId.value);
+    manifestId.value = "";
+  }
+  pause();
   preparing.value = true;
   try {
-    const m = await api.prepareSend(selected);
+    const m = await api.prepareSend(path, payloadSize.value);
+    filePath.value = path;
     fileName.value = m.file_name;
     fileSize.value = m.file_size;
     compressedSize.value = m.compressed_size;
@@ -50,14 +72,17 @@ async function pickFile() {
   }
 }
 
-async function renderCurrent() {
-  if (!canvasRef.value || !manifestId.value) return;
-  try {
-    const b64 = await api.getSendChunk(manifestId.value, currentIndex.value);
-    await renderQRCode(canvasRef.value, b64, 380);
-  } catch (e) {
-    console.error(e);
-  }
+async function pickFile() {
+  errorMsg.value = "";
+  const selected = await api.selectFile();
+  if (!selected) return;
+  await doPrepare(selected);
+}
+
+async function onPayloadSizeChange() {
+  if (!filePath.value) return;
+  errorMsg.value = "";
+  await doPrepare(filePath.value);
 }
 
 async function tick() {
@@ -80,10 +105,37 @@ function pause() {
     timer = null;
   }
 }
+function togglePlay() {
+  playing.value ? pause() : start();
+}
 function onFpsChange() {
   if (playing.value) {
     pause();
     start();
+  }
+}
+
+function enterFullscreen() {
+  if (!fileName.value) return;
+  fullscreen.value = true;
+  nextTick(() => renderCurrent());
+}
+function exitFullscreen() {
+  fullscreen.value = false;
+  nextTick(() => renderCurrent());
+}
+function toggleFullscreen() {
+  fullscreen.value ? exitFullscreen() : enterFullscreen();
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (!fullscreen.value) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    exitFullscreen();
+  } else if (e.code === "Space") {
+    e.preventDefault();
+    togglePlay();
   }
 }
 
@@ -92,6 +144,7 @@ function reset() {
   if (manifestId.value) {
     api.releaseSend(manifestId.value);
   }
+  filePath.value = "";
   fileName.value = "";
   fileSize.value = 0;
   totalChunks.value = 0;
@@ -100,7 +153,10 @@ function reset() {
   errorMsg.value = "";
 }
 
+onMounted(() => window.addEventListener("keydown", onKeydown));
+
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKeydown);
   pause();
   if (manifestId.value) api.releaseSend(manifestId.value);
 });
@@ -127,6 +183,19 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div v-else class="hint">支持任意类型文件，最大 500MB</div>
+
+          <label class="fps-row">
+            每片数据量：<strong>{{ payloadSize }} 字节</strong>
+            <input
+              type="range"
+              min="300"
+              max="2200"
+              step="100"
+              v-model.number="payloadSize"
+              @change="onPayloadSizeChange"
+            />
+            <span class="fps-tip">越小越好扫，但分片越多；改变后自动重新生成分片</span>
+          </label>
         </div>
 
         <div class="card ctrl-card">
@@ -136,6 +205,9 @@ onBeforeUnmount(() => {
               ▶ 开始播放
             </button>
             <button class="btn btn-ghost" :disabled="!playing" @click="pause">⏸ 暂停</button>
+            <button class="btn btn-ghost" :disabled="!fileName" @click="toggleFullscreen">
+              ⛶ 全屏
+            </button>
             <button class="btn btn-ghost" @click="reset">↻ 重置</button>
           </div>
           <label class="fps-row">
@@ -172,9 +244,38 @@ onBeforeUnmount(() => {
             </div>
             <p class="tip">
               将此二维码动画展示给接收方摄像头。二维码循环播放，接收方可随时开始扫描。
+              点太细扫不到时可调小「每片数据量」或点「全屏」放大。
             </p>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- 全屏播放遮罩 -->
+    <div v-if="fullscreen" class="fs-overlay" @click.self="exitFullscreen">
+      <div class="fs-stage">
+        <canvas ref="fsCanvasRef"></canvas>
+        <div class="fs-info">
+          <span>分片 {{ currentIndex + 1 }} / {{ totalChunks }}</span>
+          <span :class="{ blink: playing }">{{ playing ? "● 播放中" : "○ 已暂停" }}</span>
+        </div>
+      </div>
+      <div class="fs-controls">
+        <button class="btn btn-ghost" @click="togglePlay">
+          {{ playing ? "⏸ 暂停 (空格)" : "▶ 播放 (空格)" }}
+        </button>
+        <label class="fs-fps">
+          {{ fps }} fps
+          <input
+            type="range"
+            min="2"
+            max="25"
+            step="1"
+            v-model.number="fps"
+            @change="onFpsChange"
+          />
+        </label>
+        <button class="btn btn-ghost" @click="exitFullscreen">✕ 退出全屏 (ESC)</button>
       </div>
     </div>
   </div>
@@ -306,5 +407,57 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   color: #fca5a5;
   font-size: 13px;
+}
+
+/* 全屏播放 */
+.fs-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(0, 0, 0, 0.97);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.fs-stage {
+  position: relative;
+}
+.fs-stage canvas {
+  display: block;
+  border-radius: 14px;
+  background: #fff;
+  padding: 14px;
+  image-rendering: pixelated;
+}
+.fs-info {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 14px;
+  color: #a4abc0;
+  font-size: 15px;
+}
+.fs-controls {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 10px 18px;
+  border-radius: 10px;
+}
+.fs-fps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #a4abc0;
+  font-size: 13px;
+}
+.fs-fps input {
+  width: 120px;
+  accent-color: #4f8cff;
 }
 </style>
