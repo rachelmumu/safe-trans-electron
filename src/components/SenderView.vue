@@ -25,6 +25,14 @@ const preparing = ref(false);
 const fullscreen = ref(false);
 const errorMsg = ref("");
 
+// 手机接收器地址（二维码扫码打开，需 HTTPS；可编辑并存 localStorage）
+const receiverCanvasRef = ref<HTMLCanvasElement | null>(null);
+const RECEIVER_URL_KEY = "safe-trans-receiver-url";
+const DEFAULT_RECEIVER_URL = "https://rachelmumu.github.io/safe-trans-electron/";
+const receiverUrl = ref(
+  localStorage.getItem(RECEIVER_URL_KEY) || DEFAULT_RECEIVER_URL
+);
+
 let timer: number | null = null;
 let busy = false;
 
@@ -153,7 +161,23 @@ function reset() {
   errorMsg.value = "";
 }
 
-onMounted(() => window.addEventListener("keydown", onKeydown));
+function renderReceiverQR() {
+  if (!receiverCanvasRef.value || !receiverUrl.value) return;
+  renderQRCode(receiverCanvasRef.value, receiverUrl.value, 220);
+}
+function onReceiverUrlChange() {
+  try {
+    localStorage.setItem(RECEIVER_URL_KEY, receiverUrl.value);
+  } catch {
+    /* localStorage 不可用时静默 */
+  }
+  nextTick(() => renderReceiverQR());
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", onKeydown);
+  nextTick(() => renderReceiverQR());
+});
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeydown);
@@ -166,6 +190,34 @@ onBeforeUnmount(() => {
   <div class="sender">
     <div class="layout">
       <div class="left">
+        <div class="card receiver-card">
+          <h3>📱 手机接收</h3>
+          <div class="receiver-body">
+            <canvas
+              ref="receiverCanvasRef"
+              width="220"
+              height="220"
+              class="receiver-qr"
+            ></canvas>
+            <div class="receiver-info">
+              <p class="receiver-tip">
+                手机扫码直接打开接收页面，再对准上方文件二维码即可接收文件。
+              </p>
+              <input
+                class="receiver-input"
+                type="text"
+                v-model="receiverUrl"
+                @change="onReceiverUrlChange"
+                @blur="onReceiverUrlChange"
+                placeholder="接收器 HTTPS 地址"
+              />
+              <p class="receiver-note">
+                需先在 GitHub 开启 Pages（Settings → Pages → 分支 /docs）。地址可在此修改并自动保存。
+              </p>
+            </div>
+          </div>
+        </div>
+
         <div class="card file-card">
           <h3>① 选择文件</h3>
           <button class="btn btn-primary" :disabled="preparing" @click="pickFile">
@@ -298,6 +350,49 @@ onBeforeUnmount(() => {
   margin: 0 0 16px;
   font-size: 16px;
   color: #cfd4e6;
+}
+.receiver-card .receiver-body {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+.receiver-qr {
+  border-radius: 10px;
+  background: #fff;
+  padding: 10px;
+  image-rendering: pixelated;
+  flex-shrink: 0;
+}
+.receiver-info {
+  flex: 1;
+  min-width: 0;
+}
+.receiver-tip {
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: #cfd4e6;
+  line-height: 1.5;
+}
+.receiver-input {
+  width: 100%;
+  padding: 8px 10px;
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  color: #e6e8f0;
+  font-size: 12px;
+  font-family: inherit;
+  box-sizing: border-box;
+}
+.receiver-input:focus {
+  outline: none;
+  border-color: #4f8cff;
+}
+.receiver-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: #6b7180;
+  line-height: 1.5;
 }
 .file-info {
   margin-top: 16px;
