@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Safe Trans · 手机接收器</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: #0b0d14; color: #e6e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    overflow: hidden;
+  }
+  #app { position: fixed; inset: 0; display: flex; flex-direction: column; }
+  #video {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; background: #000;
+  }
+  /* 扫码取景框 */
+  .scan-frame {
+    position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%);
+    width: 70vw; height: 70vw; max-width: 360px; max-height: 360px;
+    border: 2px solid rgba(79, 140, 255, 0.85); border-radius: 14px;
+    box-shadow: 0 0 0 9999px rgba(0,0,0,0.45), 0 0 24px rgba(79,140,255,0.5) inset;
+    pointer-events: none;
+  }
+  .scan-frame::before, .scan-frame::after {
+    content: ""; position: absolute; width: 26px; height: 26px; border: 3px solid #4f8cff;
+  }
+  .scan-frame::before { top: -2px; left: -2px; border-right: none; border-bottom: none; border-radius: 12px 0 0 0; }
+  .scan-frame::after { bottom: -2px; right: -2px; border-left: none; border-top: none; border-radius: 0 0 12px 0; }
+  .scan-line {
+    position: absolute; left: 6%; right: 6%; height: 2px;
+    background: linear-gradient(90deg, transparent, #4f8cff, transparent);
+    animation: scanmove 2.4s ease-in-out infinite;
+  }
+  @keyframes scanmove {
+    0% { top: 6%; } 50% { top: 94%; } 100% { top: 6%; }
+  }
+
+  /* 顶部状态栏 */
+  .topbar {
+    position: absolute; top: 0; left: 0; right: 0; padding: 14px 16px;
+    display: flex; justify-content: space-between; align-items: center;
+    background: linear-gradient(180deg, rgba(0,0,0,0.7), transparent);
+    z-index: 5; font-size: 13px; color: #cfd4e6;
+  }
+  .topbar .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .dot.live { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
+  .dot.off { background: #6b7180; }
+
+  /* 底部进度面板 */
+  .panel {
+    position: absolute; left: 0; right: 0; bottom: 0; padding: 16px 18px 22px;
+    background: rgba(15, 17, 26, 0.92);
+    border-top: 1px solid rgba(255,255,255,0.08);
+    z-index: 5;
+  }
+  .panel .fname { font-weight: 600; font-size: 15px; word-break: break-all; margin-bottom: 8px; min-height: 20px; }
+  .panel .meta { display: flex; justify-content: space-between; font-size: 12px; color: #a4abc0; margin-bottom: 8px; }
+  .pbar { height: 10px; background: rgba(255,255,255,0.08); border-radius: 6px; overflow: hidden; }
+  .pfill { height: 100%; width: 0%; background: linear-gradient(90deg, #4f8cff, #6f5cff); transition: width 0.25s; }
+  .status-line { margin-top: 8px; font-size: 12px; color: #8b90a5; min-height: 16px; }
+
+  /* 开始遮罩 / 完成遮罩 */
+  .overlay {
+    position: absolute; inset: 0; z-index: 10;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: rgba(8, 9, 15, 0.92); padding: 24px; text-align: center;
+  }
+  .overlay h1 { font-size: 20px; margin: 0 0 10px; }
+  .overlay p { font-size: 14px; color: #a4abc0; line-height: 1.6; margin: 6px 0; max-width: 320px; }
+  .btn {
+    margin-top: 20px; padding: 14px 30px; font-size: 16px; font-weight: 600;
+    background: linear-gradient(135deg, #4f8cff, #6f5cff); color: #fff;
+    border: none; border-radius: 12px; cursor: pointer; min-width: 180px;
+  }
+  .btn:active { transform: scale(0.97); }
+  .btn.ghost { background: rgba(255,255,255,0.08); }
+  .err { color: #fca5a5; font-size: 13px; margin-top: 12px; max-width: 320px; word-break: break-all; }
+  .ok-icon { font-size: 48px; margin-bottom: 12px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="app">
+  <video id="video" playsinline muted autoplay></video>
+  <div class="scan-frame"><div class="scan-line"></div></div>
+
+  <div class="topbar">
+    <span><span id="liveDot" class="dot off"></span><span id="liveText">未启动</span></span>
+    <span id="engineText">Safe Trans 接收器</span>
+  </div>
+
+  <div id="panel" class="panel hidden">
+    <div class="fname" id="fname">等待接收…</div>
+    <div class="meta">
+      <span id="countText">0 / 0</span>
+      <span id="pctText">0%</span>
+    </div>
+    <div class="pbar"><div class="pfill" id="pfill"></div></div>
+    <div class="status-line" id="statusLine">将发送方二维码对准取景框</div>
+  </div>
+
+  <!-- 开始遮罩 -->
+  <div id="startOverlay" class="overlay">
+    <h1>Safe Trans 手机接收器</h1>
+    <p>用摄像头扫描发送方播放的二维码动画，文件将在浏览器内存中还原并自动下载。</p>
+    <p style="font-size:12px;color:#6b7180">建议在 HTTPS 下打开（摄像头需要安全上下文）。支持数十 MB 级文件。</p>
+    <button class="btn" id="startBtn">开启摄像头开始接收</button>
+    <div class="err" id="startErr"></div>
+  </div>
+
+  <!-- 完成遮罩 -->
+  <div id="doneOverlay" class="overlay hidden">
+    <div class="ok-icon">✅</div>
+    <h1 id="doneTitle">接收完成</h1>
+    <p id="doneInfo"></p>
+    <p style="font-size:12px;color:#6b7180" id="doneHint">如果下载未自动开始，请检查浏览器下载权限。</p>
+    <button class="btn" id="againBtn">接收下一个文件</button>
+  </div>
+</div>
+
+<script src="jsQR.js"></script>
+<script>
+"use strict";
+
+/* ===================== 协议常量（与发送端 src/protocol/packet.ts 严格对齐） ===================== */
+const MAGIC = [0x51, 0x52];
+const VERSION = 1;
+const HEADER_SIZE = 16;
+const FLAG_COMPRESSED = 1 << 0;
+
+/* CRC16/CCITT-FALSE: poly=0x1021 init=0xFFFF */
+function crc16(data) {
+  let crc = 0xffff;
+  for (let i = 0; i < data.length; i++) {
+    crc ^= data[i] << 8;
+    for (let b = 0; b < 8; b++) {
+      crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+  return crc;
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function dv(bytes) {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/* 解析单个二维码包；不合法返回 null */
+function decodePacket(bytes) {
+  if (bytes.length < HEADER_SIZE) return null;
+  if (bytes[0] !== MAGIC[0] || bytes[1] !== MAGIC[1] || bytes[2] !== VERSION) return null;
+  const v = dv(bytes);
+  const flags = bytes[3];
+  const total = v.getUint32(4, true);
+  const index = v.getUint32(8, true);
+  const plen = v.getUint16(12, true);
+  const cksum = v.getUint16(14, true);
+  if (bytes.length < HEADER_SIZE + plen) return null;
+  const payload = bytes.subarray(HEADER_SIZE, HEADER_SIZE + plen);
+  if (crc16(payload) !== cksum) return null;
+  return { flags, total, index, payload };
+}
+
+/* 解析 chunk 0 的元数据 */
+function parseMeta(payload) {
+  if (payload.length < 2) return null;
+  const v = dv(payload);
+  const nameLen = v.getUint16(0, true);
+  if (payload.length < 2 + nameLen + 8 + 32) return null;
+  const fileName = new TextDecoder().decode(payload.subarray(2, 2 + nameLen));
+  const fileSize = Number(v.getBigUint64(2 + nameLen, true));
+  const sha = payload.subarray(2 + nameLen + 8, 2 + nameLen + 8 + 32);
+  return { fileName, fileSize, sha256: toHex(sha) };
+}
+
+function toHex(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, "0");
+  return s;
+}
+
+function fmtBytes(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + " MB";
+  return (n / 1024 / 1024 / 1024).toFixed(2) + " GB";
+}
+
+/* ===================== 解压（原生 DecompressionStream，旧浏览器降级 pako） ===================== */
+let pakoLoaded = null;
+function loadPako() {
+  if (pakoLoaded) return pakoLoaded;
+  pakoLoaded = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js";
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error("pako 加载失败（浏览器过旧且无网络）"));
+    document.head.appendChild(s);
+  });
+  return pakoLoaded;
+}
+
+async function gunzipBlob(blob) {
+  if ("DecompressionStream" in window) {
+    const stream = blob.stream().pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(stream).blob();
+  }
+  await loadPako();
+  const buf = await blob.arrayBuffer();
+  const out = window.pako.ungzip(new Uint8Array(buf));
+  return new Blob([out]);
+}
+
+async function sha256Hex(blob) {
+  const buf = await blob.arrayBuffer();
+  const hash = await crypto.subtle.digest("SHA-256", buf);
+  return toHex(new Uint8Array(hash));
+}
+
+/* ===================== 接收状态机 ===================== */
+let session = null;
+let finishing = false;
+
+function resetSession() {
+  session = null;
+  finishing = false;
+}
+
+function onPacket(pkt) {
+  if (!session || session.total !== pkt.total) {
+    // 新文件 / 新会话
+    session = {
+      total: pkt.total,
+      chunks: new Map(),
+      fileName: "",
+      fileSize: 0,
+      sha256: "",
+      compressed: (pkt.flags & FLAG_COMPRESSED) !== 0,
+    };
+    setStatus("开始接收新文件…");
+  }
+  if (session.chunks.has(pkt.index)) return; // 去重
+  session.chunks.set(pkt.index, pkt.payload);
+  session.compressed = (pkt.flags & FLAG_COMPRESSED) !== 0;
+  if (pkt.index === 0) {
+    const meta = parseMeta(pkt.payload);
+    if (meta) {
+      session.fileName = meta.fileName;
+      session.fileSize = meta.fileSize;
+      session.sha256 = meta.sha256;
+    }
+  }
+  updateProgress();
+  if (!finishing && session.chunks.size >= session.total) {
+    finishing = true;
+    finish();
+  }
+}
+
+async function finish() {
+  stopScan();
+  setStatus("正在拼装并校验…");
+  try {
+    const parts = [];
+    for (let i = 1; i < session.total; i++) {
+      const c = session.chunks.get(i);
+      if (!c) throw new Error("缺少分片 " + i);
+      parts.push(c);
+    }
+    let data;
+    if (session.compressed) {
+      setStatus("正在解压…");
+      const compressed = new Blob(parts);
+      data = await gunzipBlob(compressed);
+    } else {
+      data = new Blob(parts);
+    }
+    setStatus("正在校验 SHA-256…");
+    const hash = await sha256Hex(data);
+    if (session.sha256 && hash !== session.sha256) {
+      throw new Error("SHA-256 校验失败，文件可能损坏");
+    }
+    triggerDownload(data, session.fileName || "received.bin");
+    showDone(data.size, session.fileName || "received.bin");
+  } catch (e) {
+    setStatus("接收失败：" + e.message);
+    showError(e.message);
+  }
+}
+
+function triggerDownload(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 2000);
+}
+
+/* ===================== UI ===================== */
+const $ = (id) => document.getElementById(id);
+const video = $("video");
+const canvas = document.createElement("canvas");
+const ctx = canvas.getContext("2d", { willReadFrequently: true });
+let scanRaf = null;
+let scanning = false;
+
+function updateProgress() {
+  if (!session) return;
+  $("panel").classList.remove("hidden");
+  $("fname").textContent = session.fileName || ("接收中… (" + session.total + " 片)");
+  const got = session.chunks.size;
+  const total = session.total;
+  const pct = total ? Math.min(100, Math.round((got / total) * 100)) : 0;
+  $("countText").textContent = got + " / " + total;
+  $("pctText").textContent = pct + "%";
+  $("pfill").style.width = pct + "%";
+}
+
+function setStatus(t) { $("statusLine").textContent = t; }
+
+function showDone(size, name) {
+  $("doneTitle").textContent = "接收完成 ✅";
+  $("doneInfo").innerHTML = "<b>" + escapeHtml(name) + "</b><br>" + fmtBytes(size) + " 已下载";
+  $("doneOverlay").classList.remove("hidden");
+}
+
+function showError(msg) {
+  $("doneTitle").textContent = "接收失败";
+  $("doneInfo").textContent = msg;
+  $("doneHint").textContent = "可点击下方按钮重新接收，或调整发送方每片数据量/全屏后重试。";
+  $("doneOverlay").classList.remove("hidden");
+}
+
+function escapeHtml(s) {
+  const d = document.createElement("div");
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+/* ===================== 扫码循环 ===================== */
+async function startScan() {
+  $("startErr").textContent = "";
+  if (typeof jsQR === "undefined") {
+    $("startErr").textContent = "jsQR 库未加载，请确认 jsQR.js 与本页面在同一目录。";
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    $("startErr").textContent = "当前浏览器不支持摄像头访问，请使用最新版 Chrome / Safari 并在 HTTPS 下打开。";
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } },
+      audio: false,
+    });
+  } catch (e) {
+    $("startErr").textContent = "无法访问摄像头：" + e.message + "（需 HTTPS 环境并授权摄像头）";
+    return;
+  }
+  video.srcObject = stream;
+  await video.play();
+  $("startOverlay").classList.add("hidden");
+  $("liveDot").className = "dot live";
+  $("liveText").textContent = "扫描中";
+  scanning = true;
+  resetSession();
+  tick();
+}
+
+function stopScan() {
+  scanning = false;
+  if (scanRaf) cancelAnimationFrame(scanRaf);
+  scanRaf = null;
+}
+
+function tick() {
+  if (!scanning) return;
+  if (video.readyState === video.HAVE_ENOUGH_DATA) {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const maxDim = 720; // 降采样加速解码
+    const scale = Math.min(1, maxDim / Math.max(vw, vh));
+    const cw = Math.round(vw * scale), ch = Math.round(vh * scale);
+    if (canvas.width !== cw) { canvas.width = cw; canvas.height = ch; }
+    ctx.drawImage(video, 0, 0, cw, ch);
+    const img = ctx.getImageData(0, 0, cw, ch);
+    const code = jsQR(img.data, cw, ch, { inversionAttempts: "dontInvert" });
+    if (code && code.data) {
+      try {
+        const bytes = base64ToBytes(code.data);
+        const pkt = decodePacket(bytes);
+        if (pkt) onPacket(pkt);
+      } catch (e) { /* 非协议二维码，忽略 */ }
+    }
+  }
+  scanRaf = requestAnimationFrame(tick);
+}
+
+/* ===================== 事件 ===================== */
+$("startBtn").addEventListener("click", startScan);
+$("againBtn").addEventListener("click", () => {
+  $("doneOverlay").classList.add("hidden");
+  resetSession();
+  updateProgress();
+  $("fname").textContent = "等待接收…";
+  setStatus("将发送方二维码对准取景框");
+  if (!scanning) startScan();
+});
+
+/* 兼容性提示 */
+window.addEventListener("load", () => {
+  if (!window.isSecureContext) {
+    $("startErr").textContent = "警告：当前非安全上下文（file:// 或 http:// 非 localhost），摄像头将不可用。请通过 HTTPS 打开本页面。";
+  }
+  if (!("DecompressionStream" in window)) {
+    $("engineText").textContent = "旧浏览器模式（将加载 pako）";
+  }
+});
+</script>
+</body>
+</html>

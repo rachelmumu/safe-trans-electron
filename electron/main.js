@@ -8,7 +8,7 @@ const zlib = require("zlib");
 const { pipeline } = require("stream/promises");
 const protocol = require("./protocol");
 
-const DEFAULT_chunkSize = 2000;
+const DEFAULT_PAYLOAD_SIZE = 2000;
 const MIN_PAYLOAD = 300;
 // QR V40 + ECC L 二进制容量约 2953 字节；packet 经 base64 膨胀 4/3，
 // 故 (HEADER16 + payload) * 4 / 3 <= 2953 => payload <= ~2198
@@ -93,7 +93,7 @@ ipcMain.handle("select-file", async () => {
 ipcMain.handle("prepare-send", async (_e, filePath, payloadSize) => {
   const chunkSize = Math.min(
     MAX_PAYLOAD,
-    Math.max(MIN_PAYLOAD, Number(payloadSize) || DEFAULT_chunkSize)
+    Math.max(MIN_PAYLOAD, Number(payloadSize) || DEFAULT_PAYLOAD_SIZE)
   );
   const { hash, size } = await sha256File(filePath);
   const id = newId();
