@@ -1,0 +1,37 @@
+appId: com.safetrans.app
+productName: Safe Trans
+copyright: Copyright © 2026 Safe Trans
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+
+# 纯 JS 依赖，无需原生模块重建，避免依赖 C++ 工具链
+npmRebuild: false
+
+mac:
+  category: public.app-category.utilities
+  target:
+    - dmg
+    - zip
+  icon: build/icon.icns
+  extendInfo:
+    NSCameraUsageDescription: "Safe Trans 需要使用摄像头扫描发送方的二维码以接收文件。"
+
+win:
+  target:
+    - nsis
+    - zip
+  icon: build/icon.ico
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
