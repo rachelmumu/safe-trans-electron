@@ -226,7 +226,14 @@ async function handleFeedbackAnswer(text: string): Promise<void> {
   }
   try {
     const answer = feedbackAnswerAssembler.add(text);
-    if (!answer) return;
+    if (!answer) {
+      const total = feedbackAnswerAssembler.totalCount;
+      if (total !== null) {
+        feedbackStatus.value =
+          `已识别手机应答二维码 ${feedbackAnswerAssembler.receivedCount} / ${total}，请保持对准`;
+      }
+      return;
+    }
     const peer = feedbackPeer;
     if (!peer) throw new Error("反馈连接已关闭");
     feedbackAnswerAccepted = true;
@@ -423,13 +430,18 @@ async function connectFeedback(): Promise<void> {
       feedbackOfferFrameIndex.value =
         (feedbackOfferFrameIndex.value + 1) % feedbackOfferFrames.length;
       void renderFeedbackOffer();
-    }, 700);
+    }, 1200);
     feedbackStatus.value =
       "请先在手机接收器开启摄像头，再扫描此连接二维码；连接后会自动开始传文件";
     if (!pairingVideoRef.value) throw new Error("反馈连接摄像头尚未就绪");
+    feedbackStatus.value = "正在请求电脑摄像头权限…";
     await feedbackScanner.start(pairingVideoRef.value, (text) => {
       void handleFeedbackAnswer(text);
     });
+    if (feedbackConnecting.value) {
+      feedbackStatus.value =
+        "电脑摄像头已启动，请对准手机应答二维码，并保持画面稳定";
+    }
   } catch (e) {
     if (feedbackPeer === peer) {
       stopFeedbackPairing();

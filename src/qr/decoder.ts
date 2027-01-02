@@ -17,7 +17,11 @@ export class QRScanner {
   ): Promise<void> {
     this.video = video;
     const constraints: MediaStreamConstraints = {
-      video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } },
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
       audio: false,
     };
     this.controls = await this.reader.decodeFromConstraints(

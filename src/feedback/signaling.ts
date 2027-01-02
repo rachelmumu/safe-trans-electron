@@ -11,7 +11,7 @@ export interface SignalFrame {
 }
 
 const SIGNAL_PREFIX = "STFB1";
-const SIGNAL_PART_LENGTH = 650;
+const SIGNAL_PART_LENGTH = 350;
 
 export function createSignalSessionId(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(12));
@@ -69,6 +69,14 @@ export function parseSignalFrame(text: string): SignalFrame | null {
 export class SignalAssembler {
   private count: number | null = null;
   private readonly parts = new Map<number, string>();
+
+  get receivedCount(): number {
+    return this.parts.size;
+  }
+
+  get totalCount(): number | null {
+    return this.count;
+  }
 
   constructor(
     private readonly sessionId: string,

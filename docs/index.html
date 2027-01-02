@@ -49,6 +49,14 @@
   .topbar .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
   .dot.live { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
   .dot.off { background: #6b7180; }
+  .version-mark {
+    position: absolute;
+    right: 12px;
+    bottom: 8px;
+    z-index: 20;
+    color: #6b7180;
+    font-size: 11px;
+  }
 
   /* 底部进度面板 */
   .panel {
@@ -83,8 +91,8 @@
   .err { color: #fca5a5; font-size: 13px; margin-top: 12px; max-width: 320px; word-break: break-all; }
   .ok-icon { font-size: 48px; margin-bottom: 12px; }
   .pairing-qr {
-    width: min(72vw, 360px);
-    height: min(72vw, 360px);
+    width: min(88vw, 420px);
+    height: min(88vw, 420px);
     padding: 10px;
     border-radius: 10px;
     background: #fff;
@@ -103,6 +111,7 @@
     <span><span id="liveDot" class="dot off"></span><span id="liveText">未启动</span></span>
     <span id="engineText">Safe Trans 接收器</span>
   </div>
+  <div class="version-mark">手机接收器 v2027.01.02.2</div>
 
   <div id="panel" class="panel hidden">
     <div class="fname" id="fname">等待接收…</div>
@@ -128,7 +137,8 @@
   <div id="feedbackOverlay" class="overlay hidden">
     <h1>等待发送端确认连接</h1>
     <p>请让电脑摄像头扫描此应答二维码。连接建立后会自动返回摄像头扫描文件。</p>
-    <canvas id="answerCanvas" class="pairing-qr" width="360" height="360"></canvas>
+    <canvas id="answerCanvas" class="pairing-qr" width="420" height="420"></canvas>
+    <p id="answerFrameText">连接应答二维码</p>
     <p id="feedbackStatus">正在准备局域网直连…</p>
     <button class="btn ghost" id="cancelFeedbackBtn">取消配对</button>
   </div>
@@ -157,7 +167,7 @@ const HEADER_SIZE_V2 = 20;
 const FLAG_COMPRESSED = 1 << 0;
 const FLAG_FOUNTAIN = 1 << 2;
 const SIGNAL_PREFIX = "STFB1";
-const SIGNAL_PART_LENGTH = 650;
+const SIGNAL_PART_LENGTH = 350;
 const FEEDBACK_ACK_BATCH = 24;
 const MAX_TRANSFER_CHUNKS = 100000;
 
@@ -560,10 +570,27 @@ async function renderFeedbackAnswer() {
     throw new Error("二维码生成器未加载，请刷新接收器页面");
   }
   await QRCode.toCanvas($("answerCanvas"), feedbackAnswerFrames[feedbackAnswerFrameIndex], {
-    width: 360,
+    width: 420,
     margin: 1,
     errorCorrectionLevel: "M",
   });
+  $("answerFrameText").textContent =
+    `连接应答二维码 ${feedbackAnswerFrameIndex + 1} / ${feedbackAnswerFrames.length}`;
+}
+
+function scheduleFeedbackAnswerFrame() {
+  if (feedbackAnswerFrames.length < 2) return;
+  feedbackAnswerTimer = setTimeout(async () => {
+    feedbackAnswerFrameIndex =
+      (feedbackAnswerFrameIndex + 1) % feedbackAnswerFrames.length;
+    try {
+      await renderFeedbackAnswer();
+    } catch (e) {
+      $("feedbackStatus").textContent = "渲染应答二维码失败：" + e.message;
+      return;
+    }
+    if (feedbackAnswerTimer !== null) scheduleFeedbackAnswerFrame();
+  }, 1200);
 }
 
 function flushFeedbackAcks() {
@@ -721,7 +748,7 @@ async function handleIncomingOffer(offer) {
     channel.onopen = () => {
       if (feedbackChannel !== channel) return;
       if (feedbackAnswerTimer !== null) {
-        clearInterval(feedbackAnswerTimer);
+        clearTimeout(feedbackAnswerTimer);
         feedbackAnswerTimer = null;
       }
       feedbackAnswerFrames = [];
@@ -760,13 +787,7 @@ async function handleIncomingOffer(offer) {
     );
     feedbackAnswerFrameIndex = 0;
     await renderFeedbackAnswer();
-    feedbackAnswerTimer = setInterval(() => {
-      feedbackAnswerFrameIndex =
-        (feedbackAnswerFrameIndex + 1) % feedbackAnswerFrames.length;
-      renderFeedbackAnswer().catch((e) => {
-        $("feedbackStatus").textContent = "渲染应答二维码失败：" + e.message;
-      });
-    }, 700);
+    scheduleFeedbackAnswerFrame();
     $("feedbackStatus").textContent =
       "请让电脑摄像头扫描应答二维码，并保持页面打开";
   } catch (e) {
@@ -779,7 +800,7 @@ async function handleIncomingOffer(offer) {
 
 function cancelFeedbackPairing() {
   if (feedbackAnswerTimer !== null) {
-    clearInterval(feedbackAnswerTimer);
+    clearTimeout(feedbackAnswerTimer);
     feedbackAnswerTimer = null;
   }
   feedbackChannel?.close();
