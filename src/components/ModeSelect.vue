@@ -17,7 +17,7 @@ const modes: { key: TransferMode; name: string; desc: string; icon: string }[] =
   {
     key: "feedback",
     name: "反向反馈",
-    desc: "接收方实时回传缺失位图，发送方只播缺失分片，速度最快。需两端在同一网络。",
+    desc: "文件仍通过二维码传输；手机经局域网直连回传已收分片，发送方跳过已确认内容。",
     icon: "🔁",
   },
 ];
@@ -61,8 +61,12 @@ const modes: { key: TransferMode; name: string; desc: string; icon: string }[] =
     </div>
     <div class="tips">
       <strong>提示：</strong>
-      二维码传输为单向、离线、无网络的安全通道。文件越大耗时越长，
-      建议在光线充足、摄像头稳定对焦的环境下进行。
+      <template v-if="state.transferMode === 'feedback'">
+        反馈模式需要手机接收器和同一局域网；文件内容仍只通过二维码传输。
+      </template>
+      <template v-else>
+        文件通过二维码单向、离线传输。文件越大耗时越长，建议在光线充足、摄像头稳定对焦的环境下进行。
+      </template>
     </div>
   </div>
 </template>

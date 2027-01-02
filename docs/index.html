@@ -82,6 +82,15 @@
   .btn.ghost { background: rgba(255,255,255,0.08); }
   .err { color: #fca5a5; font-size: 13px; margin-top: 12px; max-width: 320px; word-break: break-all; }
   .ok-icon { font-size: 48px; margin-bottom: 12px; }
+  .pairing-qr {
+    width: min(72vw, 360px);
+    height: min(72vw, 360px);
+    padding: 10px;
+    border-radius: 10px;
+    background: #fff;
+    image-rendering: pixelated;
+  }
+  #feedbackStatus { color: #a4abc0; font-size: 13px; line-height: 1.5; max-width: 340px; }
   .hidden { display: none !important; }
 </style>
 </head>
@@ -110,9 +119,18 @@
   <div id="startOverlay" class="overlay">
     <h1>Safe Trans 手机接收器</h1>
     <p>用摄像头扫描发送方播放的二维码动画，文件将在浏览器内存中还原并自动下载。</p>
+    <p style="font-size:12px;color:#6b7180">反向反馈模式下，先扫描发送端的连接二维码；配对成功后再自动扫描文件二维码。</p>
     <p style="font-size:12px;color:#6b7180">建议在 HTTPS 下打开（摄像头需要安全上下文）。支持数十 MB 级文件。</p>
     <button class="btn" id="startBtn">开启摄像头开始接收</button>
     <div class="err" id="startErr"></div>
+  </div>
+
+  <div id="feedbackOverlay" class="overlay hidden">
+    <h1>等待发送端确认连接</h1>
+    <p>请让电脑摄像头扫描此应答二维码。连接建立后会自动返回摄像头扫描文件。</p>
+    <canvas id="answerCanvas" class="pairing-qr" width="360" height="360"></canvas>
+    <p id="feedbackStatus">正在准备局域网直连…</p>
+    <button class="btn ghost" id="cancelFeedbackBtn">取消配对</button>
   </div>
 
   <!-- 完成遮罩 -->
@@ -126,6 +144,7 @@
 </div>
 
 <script src="jsQR.js"></script>
+<script src="qrcode.min.js"></script>
 <script>
 "use strict";
 
@@ -137,6 +156,10 @@ const HEADER_SIZE = 16;
 const HEADER_SIZE_V2 = 20;
 const FLAG_COMPRESSED = 1 << 0;
 const FLAG_FOUNTAIN = 1 << 2;
+const SIGNAL_PREFIX = "STFB1";
+const SIGNAL_PART_LENGTH = 650;
+const FEEDBACK_ACK_BATCH = 24;
+const MAX_TRANSFER_CHUNKS = 100000;
 
 /* CRC16/CCITT-FALSE: poly=0x1021 init=0xFFFF */
 function crc16(data) {
@@ -155,6 +178,65 @@ function base64ToBytes(b64) {
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+function bytesToBase64Url(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function signalFrames(sessionId, kind, description) {
+  const json = JSON.stringify({ type: description.type, sdp: description.sdp });
+  const encoded = bytesToBase64Url(new TextEncoder().encode(json));
+  const count = Math.ceil(encoded.length / SIGNAL_PART_LENGTH);
+  if (count < 1 || count > 64) throw new Error("连接信令过大，无法生成二维码");
+  const frames = [];
+  for (let i = 0; i < count; i++) {
+    const payload = encoded.slice(i * SIGNAL_PART_LENGTH, (i + 1) * SIGNAL_PART_LENGTH);
+    frames.push(`${SIGNAL_PREFIX}|${sessionId}|${kind}|${i + 1}|${count}|${payload}`);
+  }
+  return frames;
+}
+
+function parseSignalFrame(text) {
+  if (!text.startsWith(`${SIGNAL_PREFIX}|`)) return null;
+  const parts = text.split("|");
+  if (parts.length !== 6) throw new Error("连接二维码格式错误");
+  const [, sessionId, kind, rawIndex, rawCount, payload] = parts;
+  const index = Number(rawIndex);
+  const count = Number(rawCount);
+  if (
+    !/^[0-9a-f]{24}$/i.test(sessionId) ||
+    (kind !== "offer" && kind !== "answer") ||
+    !Number.isInteger(index) ||
+    !Number.isInteger(count) ||
+    index < 1 ||
+    count < 1 ||
+    index > count ||
+    count > 64 ||
+    !/^[A-Za-z0-9_-]+$/.test(payload)
+  ) {
+    throw new Error("连接二维码内容无效");
+  }
+  return { sessionId, kind, index, count, payload };
+}
+
+function descriptionFromSignal(encoded, expectedType) {
+  const base64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+  const description = JSON.parse(new TextDecoder().decode(base64ToBytes(padded)));
+  if (
+    description.type !== expectedType ||
+    typeof description.sdp !== "string" ||
+    description.sdp.length === 0
+  ) {
+    throw new Error("连接描述无效");
+  }
+  return description;
 }
 
 function dv(bytes) {
@@ -391,6 +473,335 @@ let scanCount = 0;
 let failCount = 0;
 let lastSeen = -1;
 let lastLen = 0;
+let feedbackPeer = null;
+let feedbackChannel = null;
+let feedbackSessionId = "";
+let feedbackTransferId = "";
+let feedbackTransferTotal = 0;
+let feedbackBusy = false;
+let feedbackAnswerFrames = [];
+let feedbackAnswerFrameIndex = 0;
+let feedbackAnswerTimer = null;
+let feedbackAckTimer = null;
+const feedbackPendingAcks = new Set();
+let incomingOfferSessionId = "";
+let incomingOfferCount = 0;
+let incomingOfferParts = new Map();
+
+function clearOfferAssembly() {
+  incomingOfferSessionId = "";
+  incomingOfferCount = 0;
+  incomingOfferParts = new Map();
+}
+
+function addIncomingOfferFrame(text) {
+  const frame = parseSignalFrame(text);
+  if (!frame || frame.kind !== "offer") return null;
+  if (
+    frame.sessionId === feedbackSessionId &&
+    feedbackChannel &&
+    feedbackChannel.readyState === "open"
+  ) {
+    return null;
+  }
+  if (incomingOfferSessionId !== frame.sessionId) {
+    incomingOfferSessionId = frame.sessionId;
+    incomingOfferCount = frame.count;
+    incomingOfferParts = new Map();
+  }
+  if (incomingOfferCount !== frame.count) {
+    throw new Error("连接二维码分片数量不一致");
+  }
+  const previous = incomingOfferParts.get(frame.index);
+  if (previous !== undefined && previous !== frame.payload) {
+    throw new Error("连接二维码分片内容不一致");
+  }
+  incomingOfferParts.set(frame.index, frame.payload);
+  if (incomingOfferParts.size !== incomingOfferCount) return null;
+  let encoded = "";
+  for (let i = 1; i <= incomingOfferCount; i++) {
+    const part = incomingOfferParts.get(i);
+    if (part === undefined) return null;
+    encoded += part;
+  }
+  return {
+    sessionId: incomingOfferSessionId,
+    description: descriptionFromSignal(encoded, "offer"),
+  };
+}
+
+function waitForIceGathering(peer) {
+  if (peer.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      peer.removeEventListener("icegatheringstatechange", onStateChange);
+      clearTimeout(timeout);
+    };
+    const onStateChange = () => {
+      if (peer.signalingState === "closed") {
+        cleanup();
+        reject(new Error("反馈连接已取消"));
+        return;
+      }
+      if (peer.iceGatheringState !== "complete") return;
+      cleanup();
+      resolve();
+    };
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error("等待局域网直连信息超时"));
+    }, 15000);
+    peer.addEventListener("icegatheringstatechange", onStateChange);
+  });
+}
+
+async function renderFeedbackAnswer() {
+  if (!window.QRCode || !feedbackAnswerFrames.length) {
+    throw new Error("二维码生成器未加载，请刷新接收器页面");
+  }
+  await QRCode.toCanvas($("answerCanvas"), feedbackAnswerFrames[feedbackAnswerFrameIndex], {
+    width: 360,
+    margin: 1,
+    errorCorrectionLevel: "M",
+  });
+}
+
+function flushFeedbackAcks() {
+  if (
+    !feedbackChannel ||
+    feedbackChannel.readyState !== "open" ||
+    feedbackPendingAcks.size === 0
+  ) {
+    return;
+  }
+  if (feedbackAckTimer !== null) {
+    clearTimeout(feedbackAckTimer);
+    feedbackAckTimer = null;
+  }
+  const indices = [...feedbackPendingAcks];
+  if (sendFeedbackAck(indices)) {
+    feedbackPendingAcks.clear();
+  }
+}
+
+function sendFeedbackAck(indices) {
+  if (!feedbackChannel || feedbackChannel.readyState !== "open") return false;
+  try {
+    feedbackChannel.send(JSON.stringify({
+      type: "ack",
+      sessionId: feedbackSessionId,
+      indices,
+    }));
+    return true;
+  } catch (e) {
+    setStatus("反馈发送失败：" + e.message);
+    console.error("feedback ack failed", e);
+    return false;
+  }
+}
+
+function queueFeedbackAck(index) {
+  if (
+    !feedbackChannel ||
+    feedbackChannel.readyState !== "open" ||
+    !feedbackTransferId
+  ) {
+    return;
+  }
+  feedbackPendingAcks.add(index);
+  if (feedbackPendingAcks.size >= FEEDBACK_ACK_BATCH) {
+    flushFeedbackAcks();
+  } else if (feedbackAckTimer === null) {
+    feedbackAckTimer = setTimeout(flushFeedbackAcks, 250);
+  }
+}
+
+function sendFeedbackSnapshot() {
+  if (
+    !session ||
+    session.mode !== "normal" ||
+    session.total > MAX_TRANSFER_CHUNKS ||
+    !feedbackTransferId ||
+    session.total !== feedbackTransferTotal
+  ) {
+    return;
+  }
+  const received = new Uint8Array(Math.ceil(session.total / 8));
+  for (const index of session.chunks.keys()) {
+    if (index >= 0 && index < session.total) {
+      received[index >> 3] |= 1 << (index & 7);
+    }
+  }
+  for (let offset = 0; offset < received.length; offset += 4096) {
+    const bitmap = bytesToBase64Url(received.subarray(offset, offset + 4096));
+    try {
+      feedbackChannel.send(JSON.stringify({
+        type: "snapshot",
+        sessionId: feedbackSessionId,
+        total: session.total,
+        offset,
+        bitmap,
+      }));
+    } catch (e) {
+      setStatus("发送接收状态失败：" + e.message);
+      console.error("feedback snapshot failed", e);
+      return;
+    }
+  }
+}
+
+function handleFeedbackControlMessage(event) {
+  if (typeof event.data !== "string") {
+    setStatus("反馈控制消息格式错误");
+    return;
+  }
+  try {
+    const message = JSON.parse(event.data);
+    if (
+      message.type !== "begin" ||
+      message.sessionId !== feedbackSessionId ||
+      typeof message.transferId !== "string" ||
+      !/^[0-9a-f]{16}$/i.test(message.transferId) ||
+      !Number.isSafeInteger(message.total) ||
+      message.total < 1 ||
+      message.total > MAX_TRANSFER_CHUNKS
+    ) {
+      throw new Error("传输初始化信息无效");
+    }
+    if (
+      feedbackTransferId === message.transferId &&
+      feedbackTransferTotal !== message.total
+    ) {
+      throw new Error("同一传输会话的分片总数不一致");
+    }
+    if (feedbackTransferId !== message.transferId) {
+      resetSession();
+      $("panel").classList.add("hidden");
+      feedbackTransferId = message.transferId;
+      feedbackTransferTotal = message.total;
+    }
+    setStatus("反馈直连已建立，正在接收二维码分片…");
+    sendFeedbackSnapshot();
+  } catch (e) {
+    setStatus("反馈控制消息无效：" + e.message);
+    console.error("feedback control message failed", e);
+  }
+}
+
+async function handleIncomingOffer(offer) {
+  if (feedbackBusy) return;
+  feedbackBusy = true;
+  stopScan();
+  feedbackChannel?.close();
+  feedbackPeer?.close();
+  feedbackChannel = null;
+  feedbackPeer = null;
+  $("feedbackOverlay").classList.remove("hidden");
+  $("feedbackStatus").textContent = "正在建立局域网直连…";
+  if (!window.RTCPeerConnection) {
+    $("feedbackStatus").textContent = "当前浏览器不支持 WebRTC 反馈连接";
+    return;
+  }
+  if (!window.QRCode || !QRCode.toCanvas) {
+    $("feedbackStatus").textContent = "二维码生成器未加载，请刷新接收器页面";
+    return;
+  }
+
+  const peer = new RTCPeerConnection({ iceServers: [] });
+  feedbackPeer = peer;
+  feedbackSessionId = offer.sessionId;
+  peer.ondatachannel = (event) => {
+    if (event.channel.label !== "safe-trans-feedback") {
+      event.channel.close();
+      return;
+    }
+    const channel = event.channel;
+    feedbackChannel = channel;
+    channel.onmessage = handleFeedbackControlMessage;
+    channel.onopen = () => {
+      if (feedbackChannel !== channel) return;
+      if (feedbackAnswerTimer !== null) {
+        clearInterval(feedbackAnswerTimer);
+        feedbackAnswerTimer = null;
+      }
+      feedbackAnswerFrames = [];
+      $("feedbackOverlay").classList.add("hidden");
+      setStatus(
+        feedbackTransferId
+          ? "反馈直连已建立，正在扫描文件二维码…"
+          : "反馈直连已建立，等待发送端开始传输…"
+      );
+      feedbackBusy = false;
+      scanning = true;
+      tick();
+      flushFeedbackAcks();
+    };
+    channel.onclose = () => {
+      if (feedbackChannel !== channel) return;
+      setStatus("反馈连接已断开；二维码扫描仍可继续");
+    };
+  };
+  peer.onconnectionstatechange = () => {
+    if (feedbackPeer === peer && peer.connectionState === "failed") {
+      $("feedbackStatus").textContent = "局域网直连失败，请取消配对后重试";
+    }
+  };
+
+  try {
+    await peer.setRemoteDescription(offer.description);
+    const answer = await peer.createAnswer();
+    await peer.setLocalDescription(answer);
+    await waitForIceGathering(peer);
+    if (feedbackPeer !== peer || !peer.localDescription) return;
+    feedbackAnswerFrames = signalFrames(
+      offer.sessionId,
+      "answer",
+      peer.localDescription
+    );
+    feedbackAnswerFrameIndex = 0;
+    await renderFeedbackAnswer();
+    feedbackAnswerTimer = setInterval(() => {
+      feedbackAnswerFrameIndex =
+        (feedbackAnswerFrameIndex + 1) % feedbackAnswerFrames.length;
+      renderFeedbackAnswer().catch((e) => {
+        $("feedbackStatus").textContent = "渲染应答二维码失败：" + e.message;
+      });
+    }, 700);
+    $("feedbackStatus").textContent =
+      "请让电脑摄像头扫描应答二维码，并保持页面打开";
+  } catch (e) {
+    if (feedbackPeer === peer) {
+      $("feedbackStatus").textContent = "反馈配对失败：" + e.message;
+      console.error("feedback setup failed", e);
+    }
+  }
+}
+
+function cancelFeedbackPairing() {
+  if (feedbackAnswerTimer !== null) {
+    clearInterval(feedbackAnswerTimer);
+    feedbackAnswerTimer = null;
+  }
+  feedbackChannel?.close();
+  feedbackPeer?.close();
+  feedbackChannel = null;
+  feedbackPeer = null;
+  feedbackSessionId = "";
+  feedbackBusy = false;
+  feedbackAnswerFrames = [];
+  feedbackPendingAcks.clear();
+  if (feedbackAckTimer !== null) {
+    clearTimeout(feedbackAckTimer);
+    feedbackAckTimer = null;
+  }
+  $("feedbackOverlay").classList.add("hidden");
+  clearOfferAssembly();
+  setStatus("配对已取消；可继续扫描二维码");
+  if (!scanning) {
+    scanning = true;
+    tick();
+  }
+}
 
 function resetSession() {
   session = null;
@@ -399,6 +810,13 @@ function resetSession() {
   failCount = 0;
   lastSeen = -1;
   lastLen = 0;
+  feedbackTransferId = "";
+  feedbackTransferTotal = 0;
+  feedbackPendingAcks.clear();
+  if (feedbackAckTimer !== null) {
+    clearTimeout(feedbackAckTimer);
+    feedbackAckTimer = null;
+  }
   if (typeof updateDebug === "function") updateDebug();
 }
 
@@ -417,6 +835,33 @@ function newSession(mode, total, flags) {
 }
 
 function onPacket(pkt) {
+  const feedbackActive =
+    feedbackTransferId &&
+    feedbackChannel &&
+    feedbackChannel.readyState === "open";
+  if (
+    !Number.isSafeInteger(pkt.total) ||
+    pkt.total < 1 ||
+    (feedbackActive && pkt.total > MAX_TRANSFER_CHUNKS) ||
+    (pkt.version === 1 &&
+      (!Number.isSafeInteger(pkt.index) || pkt.index < 0 || pkt.index >= pkt.total))
+  ) {
+    failCount++;
+    setStatus("分片总数或编号超出支持范围");
+    updateDebug();
+    return;
+  }
+  if (
+    feedbackActive &&
+    pkt.version === 1 &&
+    (pkt.flags & FLAG_FOUNTAIN) === 0 &&
+    pkt.total !== feedbackTransferTotal
+  ) {
+    failCount++;
+    setStatus("二维码分片总数与当前反馈会话不一致");
+    updateDebug();
+    return;
+  }
   // v2 喷泉码编码包
   if (pkt.version === 2) {
     if (!session || session.mode !== "fountain" || session.total !== pkt.total) {
@@ -468,7 +913,9 @@ function onPacket(pkt) {
     }
   }
   updateProgress();
+  queueFeedbackAck(pkt.index);
   if (!finishing && session.chunks.size >= session.total) {
+    flushFeedbackAcks();
     finishing = true;
     finish();
   }
@@ -588,6 +1035,8 @@ function escapeHtml(s) {
 /* ===================== 扫码循环 ===================== */
 async function startScan() {
   $("startErr").textContent = "";
+  clearOfferAssembly();
+  feedbackBusy = false;
   if (typeof jsQR === "undefined") {
     $("startErr").textContent = "jsQR 库未加载，请确认 jsQR.js 与本页面在同一目录。";
     return;
@@ -637,6 +1086,18 @@ function tick() {
     if (code && code.data) {
       scanCount++;
       lastLen = code.data.length;
+      if (code.data.startsWith(`${SIGNAL_PREFIX}|`)) {
+        try {
+          const offer = addIncomingOfferFrame(code.data);
+          if (offer) void handleIncomingOffer(offer);
+        } catch (e) {
+          failCount++;
+          setStatus("连接二维码解析失败：" + e.message);
+        }
+        updateDebug();
+        scanRaf = requestAnimationFrame(tick);
+        return;
+      }
       let pkt = null;
       try {
         const bytes = base64ToBytes(code.data);
@@ -654,12 +1115,14 @@ function tick() {
 $("startBtn").addEventListener("click", startScan);
 $("againBtn").addEventListener("click", () => {
   $("doneOverlay").classList.add("hidden");
+  cancelFeedbackPairing();
   resetSession();
   updateProgress();
   $("fname").textContent = "等待接收…";
   setStatus("将发送方二维码对准取景框");
   if (!scanning) startScan();
 });
+$("cancelFeedbackBtn").addEventListener("click", cancelFeedbackPairing);
 
 /* 兼容性提示 */
 window.addEventListener("load", () => {

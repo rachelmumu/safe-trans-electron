@@ -2,6 +2,12 @@
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { api } from "../api";
 import { renderQRCode } from "../qr/generator";
+import { QRScanner } from "../qr/decoder";
+import {
+  SignalAssembler,
+  createSignalFrames,
+  createSignalSessionId,
+} from "../feedback/signaling";
 import {
   state,
   formatBytes,
@@ -9,8 +15,12 @@ import {
   formatDuration,
 } from "../store/transfer";
 
+const MAX_FEEDBACK_CHUNKS = 100000;
+
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const fsCanvasRef = ref<HTMLCanvasElement | null>(null);
+const pairingCanvasRef = ref<HTMLCanvasElement | null>(null);
+const pairingVideoRef = ref<HTMLVideoElement | null>(null);
 
 const filePath = ref("");
 const fileName = ref("");
@@ -26,6 +36,13 @@ const preparing = ref(false);
 const fullscreen = ref(false);
 const errorMsg = ref("");
 const sendMode = ref<"normal" | "fountain" | "feedback">("normal");
+const pairingVisible = ref(false);
+const feedbackConnecting = ref(false);
+const feedbackConnected = ref(false);
+const feedbackAcked = ref(0);
+const feedbackStatus = ref("");
+const feedbackOfferFrameIndex = ref(0);
+const feedbackOfferFrameCount = ref(0);
 
 // 手机接收器地址（二维码扫码打开，需 HTTPS；可编辑并存 localStorage）
 const receiverCanvasRef = ref<HTMLCanvasElement | null>(null);
@@ -37,8 +54,18 @@ const receiverUrl = ref(
 
 let timer: number | null = null;
 let busy = false;
+let feedbackOfferTimer: number | null = null;
+let feedbackPeer: RTCPeerConnection | null = null;
+let feedbackChannel: RTCDataChannel | null = null;
+let feedbackSessionId = "";
+let feedbackOfferFrames: string[] = [];
+let feedbackAnswerAssembler: SignalAssembler | null = null;
+let feedbackAnswerAccepted = false;
+const feedbackScanner = new QRScanner();
+const acknowledgedChunks = new Set<number>();
 
 const isFountain = computed(() => sendMode.value === "fountain");
+const isFeedback = computed(() => sendMode.value === "feedback");
 const progress = computed(() => {
   if (!totalChunks.value) return 0;
   if (isFountain.value) {
@@ -46,10 +73,18 @@ const progress = computed(() => {
     const soft = totalChunks.value * 1.5;
     return Math.min(100, ((currentIndex.value + 1) / soft) * 100);
   }
+  if (isFeedback.value) {
+    return (feedbackAcked.value / totalChunks.value) * 100;
+  }
   return ((currentIndex.value + 1) / totalChunks.value) * 100;
 });
 const eta = computed(() => {
   if (isFountain.value) return "无限循环，接收集齐即停";
+  if (isFeedback.value) {
+    return feedbackConnected.value
+      ? `接收端已确认 ${feedbackAcked.value} / ${totalChunks.value}`
+      : "连接接收端后显示确认进度";
+  }
   return formatDuration(estimateSeconds(totalChunks.value, fps.value));
 });
 
@@ -70,6 +105,7 @@ async function renderCurrent() {
 }
 
 async function doPrepare(path: string) {
+  cancelFeedback();
   if (manifestId.value) {
     api.releaseSend(manifestId.value);
     manifestId.value = "";
@@ -113,6 +149,20 @@ async function tick() {
   if (isFountain.value) {
     // 喷泉码：播放序号单调递增、不循环（每个 seed 生成唯一编码包）
     currentIndex.value = currentIndex.value + 1;
+  } else if (isFeedback.value) {
+    let found = false;
+    for (let i = 0; i < totalChunks.value; i++) {
+      currentIndex.value = (currentIndex.value + 1) % totalChunks.value;
+      if (!acknowledgedChunks.has(currentIndex.value)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      pause();
+      busy = false;
+      return;
+    }
   } else {
     currentIndex.value = (currentIndex.value + 1) % totalChunks.value;
   }
@@ -122,8 +172,274 @@ async function tick() {
 
 function start() {
   if (playing.value || totalChunks.value === 0) return;
+  if (isFeedback.value && !feedbackConnected.value) {
+    void connectFeedback();
+    return;
+  }
+  startPlayback();
+}
+
+function startPlayback() {
+  if (playing.value || totalChunks.value === 0) return;
+  if (isFeedback.value && feedbackAcked.value >= totalChunks.value) return;
   playing.value = true;
   timer = window.setInterval(tick, Math.max(40, Math.round(1000 / fps.value)));
+}
+
+function waitForIceGathering(peer: RTCPeerConnection): Promise<void> {
+  if (peer.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      peer.removeEventListener("icegatheringstatechange", onStateChange);
+      window.clearTimeout(timeout);
+    };
+    const onStateChange = () => {
+      if (peer.signalingState === "closed") {
+        cleanup();
+        reject(new Error("反馈连接已取消"));
+        return;
+      }
+      if (peer.iceGatheringState !== "complete") return;
+      cleanup();
+      resolve();
+    };
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      reject(new Error("等待局域网直连信息超时"));
+    }, 15000);
+    peer.addEventListener("icegatheringstatechange", onStateChange);
+  });
+}
+
+async function renderFeedbackOffer(): Promise<void> {
+  if (!pairingCanvasRef.value || feedbackOfferFrames.length === 0) return;
+  await renderQRCode(
+    pairingCanvasRef.value,
+    feedbackOfferFrames[feedbackOfferFrameIndex.value],
+    440
+  );
+}
+
+async function handleFeedbackAnswer(text: string): Promise<void> {
+  if (!feedbackConnecting.value || feedbackAnswerAccepted || !feedbackAnswerAssembler) {
+    return;
+  }
+  try {
+    const answer = feedbackAnswerAssembler.add(text);
+    if (!answer) return;
+    const peer = feedbackPeer;
+    if (!peer) throw new Error("反馈连接已关闭");
+    feedbackAnswerAccepted = true;
+    feedbackStatus.value = "已收到手机应答，正在建立局域网直连…";
+    await peer.setRemoteDescription(answer);
+  } catch (e) {
+    feedbackStatus.value = "连接二维码无效：" + String(e);
+  }
+}
+
+function handleFeedbackMessage(event: MessageEvent): void {
+  if (typeof event.data !== "string") {
+    feedbackStatus.value = "反馈消息格式错误";
+    return;
+  }
+  try {
+    const message = JSON.parse(event.data);
+    if (message.sessionId !== feedbackSessionId) {
+      throw new Error("反馈消息与当前会话不匹配");
+    }
+    let updated = false;
+    if (message.type === "ack") {
+      if (!Array.isArray(message.indices) || message.indices.length > 128) {
+        throw new Error("反馈分片列表格式错误");
+      }
+      for (const index of message.indices) {
+        if (!Number.isSafeInteger(index) || index < 0 || index >= totalChunks.value) {
+          throw new Error("反馈分片编号超出范围");
+        }
+        if (!acknowledgedChunks.has(index)) {
+          acknowledgedChunks.add(index);
+          updated = true;
+        }
+      }
+    } else if (message.type === "snapshot") {
+      const totalBytes = Math.ceil(totalChunks.value / 8);
+      if (
+        message.total !== totalChunks.value ||
+        !Number.isSafeInteger(message.offset) ||
+        message.offset < 0 ||
+        message.offset % 4096 !== 0 ||
+        typeof message.bitmap !== "string" ||
+        message.bitmap.length > 5500
+      ) {
+        throw new Error("接收状态位图格式错误");
+      }
+      const base64 = message.bitmap.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+      const binary = atob(padded);
+      if (
+        binary.length === 0 ||
+        binary.length > 4096 ||
+        message.offset + binary.length > totalBytes
+      ) {
+        throw new Error("接收状态位图超出范围");
+      }
+      for (let byteIndex = 0; byteIndex < binary.length; byteIndex++) {
+        const bits = binary.charCodeAt(byteIndex);
+        for (let bit = 0; bit < 8; bit++) {
+          const index = (message.offset + byteIndex) * 8 + bit;
+          if (index >= totalChunks.value || (bits & (1 << bit)) === 0) continue;
+          if (!acknowledgedChunks.has(index)) {
+            acknowledgedChunks.add(index);
+            updated = true;
+          }
+        }
+      }
+    } else {
+      throw new Error("未知反馈消息类型");
+    }
+    if (updated) feedbackAcked.value = acknowledgedChunks.size;
+    if (feedbackAcked.value >= totalChunks.value) {
+      pause();
+      feedbackStatus.value = "接收端已确认全部分片";
+    }
+  } catch (e) {
+    feedbackStatus.value = "反馈数据无效：" + String(e);
+  }
+}
+
+function stopFeedbackPairing(): void {
+  if (feedbackOfferTimer !== null) {
+    clearInterval(feedbackOfferTimer);
+    feedbackOfferTimer = null;
+  }
+  feedbackScanner.stop();
+}
+
+function cancelFeedback(): void {
+  stopFeedbackPairing();
+  feedbackChannel?.close();
+  feedbackPeer?.close();
+  feedbackChannel = null;
+  feedbackPeer = null;
+  feedbackSessionId = "";
+  feedbackOfferFrames = [];
+  feedbackOfferFrameIndex.value = 0;
+  feedbackOfferFrameCount.value = 0;
+  feedbackAnswerAssembler = null;
+  feedbackAnswerAccepted = false;
+  feedbackConnecting.value = false;
+  feedbackConnected.value = false;
+  feedbackAcked.value = 0;
+  feedbackStatus.value = "";
+  pairingVisible.value = false;
+  acknowledgedChunks.clear();
+}
+
+async function connectFeedback(): Promise<void> {
+  if (feedbackConnecting.value || feedbackConnected.value || !fileName.value) return;
+  if (totalChunks.value > MAX_FEEDBACK_CHUNKS) {
+    feedbackStatus.value = "反馈模式最多支持 100,000 个分片，请增大每片数据量";
+    pairingVisible.value = true;
+    return;
+  }
+  if (typeof RTCPeerConnection === "undefined") {
+    feedbackStatus.value = "当前 Electron 运行环境不支持 WebRTC";
+    pairingVisible.value = true;
+    return;
+  }
+  cancelFeedback();
+  errorMsg.value = "";
+  feedbackConnecting.value = true;
+  pairingVisible.value = true;
+  feedbackStatus.value = "正在准备局域网直连二维码…";
+  feedbackSessionId = createSignalSessionId();
+  feedbackAnswerAssembler = new SignalAssembler(feedbackSessionId, "answer");
+
+  let peer: RTCPeerConnection;
+  try {
+    peer = new RTCPeerConnection({ iceServers: [] });
+  } catch (e) {
+    feedbackConnecting.value = false;
+    feedbackStatus.value = "无法创建 WebRTC 连接：" + String(e);
+    return;
+  }
+  feedbackPeer = peer;
+  const channel = peer.createDataChannel("safe-trans-feedback", { ordered: true });
+  feedbackChannel = channel;
+  channel.onopen = () => {
+    if (feedbackChannel !== channel) return;
+    feedbackConnecting.value = false;
+    feedbackConnected.value = true;
+    feedbackStatus.value = "已建立直连；二维码仍承载文件内容";
+    try {
+      channel.send(JSON.stringify({
+        type: "begin",
+        sessionId: feedbackSessionId,
+        transferId: manifestId.value,
+        total: totalChunks.value,
+      }));
+    } catch (e) {
+      feedbackStatus.value = "发送传输初始化信息失败：" + String(e);
+      return;
+    }
+    stopFeedbackPairing();
+    pairingVisible.value = false;
+    currentIndex.value = 0;
+    void renderCurrent().then(() => {
+      if (!errorMsg.value) startPlayback();
+    });
+  };
+  channel.onmessage = handleFeedbackMessage;
+  channel.onclose = () => {
+    if (feedbackChannel !== channel) return;
+    feedbackConnected.value = false;
+    if (playing.value) pause();
+    feedbackStatus.value = "反馈连接已断开，已暂停发送";
+  };
+  peer.onconnectionstatechange = () => {
+    if (feedbackPeer === peer && peer.connectionState === "failed") {
+      stopFeedbackPairing();
+      feedbackConnecting.value = false;
+      feedbackStatus.value = "局域网直连中断，请重新建立反馈连接";
+      if (playing.value) pause();
+    }
+  };
+
+  try {
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+    await waitForIceGathering(peer);
+    if (feedbackPeer !== peer || !peer.localDescription) return;
+    feedbackOfferFrames = createSignalFrames(
+      feedbackSessionId,
+      "offer",
+      peer.localDescription
+    );
+    feedbackOfferFrameIndex.value = 0;
+    feedbackOfferFrameCount.value = feedbackOfferFrames.length;
+    await nextTick();
+    await renderFeedbackOffer();
+    feedbackOfferTimer = window.setInterval(() => {
+      feedbackOfferFrameIndex.value =
+        (feedbackOfferFrameIndex.value + 1) % feedbackOfferFrames.length;
+      void renderFeedbackOffer();
+    }, 700);
+    feedbackStatus.value =
+      "请先在手机接收器开启摄像头，再扫描此连接二维码；连接后会自动开始传文件";
+    if (!pairingVideoRef.value) throw new Error("反馈连接摄像头尚未就绪");
+    await feedbackScanner.start(pairingVideoRef.value, (text) => {
+      void handleFeedbackAnswer(text);
+    });
+  } catch (e) {
+    if (feedbackPeer === peer) {
+      stopFeedbackPairing();
+      peer.close();
+      feedbackPeer = null;
+      feedbackChannel = null;
+      feedbackConnecting.value = false;
+      feedbackStatus.value = "建立反馈连接失败：" + String(e);
+    }
+  }
 }
 function pause() {
   playing.value = false;
@@ -168,6 +484,7 @@ function onKeydown(e: KeyboardEvent) {
 
 function reset() {
   pause();
+  cancelFeedback();
   if (manifestId.value) {
     api.releaseSend(manifestId.value);
   }
@@ -201,6 +518,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeydown);
   pause();
+  cancelFeedback();
   if (manifestId.value) api.releaseSend(manifestId.value);
 });
 </script>
@@ -221,6 +539,9 @@ onBeforeUnmount(() => {
             <div class="receiver-info">
               <p class="receiver-tip">
                 手机扫码直接打开接收页面，再对准上方文件二维码即可接收文件。
+                <template v-if="isFeedback">
+                  反馈模式需要先配对，双方必须连接同一局域网。
+                </template>
               </p>
               <input
                 class="receiver-input"
@@ -272,8 +593,16 @@ onBeforeUnmount(() => {
         <div class="card ctrl-card">
           <h3>② 播放控制</h3>
           <div class="row">
-            <button class="btn btn-primary" :disabled="!fileName || playing" @click="start">
-              ▶ 开始播放
+            <button
+              class="btn btn-primary"
+              :disabled="!fileName || playing || feedbackConnecting || feedbackAcked >= totalChunks && isFeedback"
+              @click="start"
+            >
+              {{
+                isFeedback
+                  ? feedbackConnected ? "▶ 继续发送" : feedbackConnecting ? "正在配对…" : "🔗 配对并发送"
+                  : "▶ 开始播放"
+              }}
             </button>
             <button class="btn btn-ghost" :disabled="!playing" @click="pause">⏸ 暂停</button>
             <button class="btn btn-ghost" :disabled="!fileName" @click="toggleFullscreen">
@@ -281,6 +610,9 @@ onBeforeUnmount(() => {
             </button>
             <button class="btn btn-ghost" @click="reset">↻ 重置</button>
           </div>
+          <p v-if="isFeedback && feedbackStatus" class="feedback-status">
+            {{ feedbackStatus }}
+          </p>
           <label class="fps-row">
             播放速度：<strong>{{ fps }} fps</strong>
             <input
@@ -313,16 +645,48 @@ onBeforeUnmount(() => {
               <span v-if="isFountain">
                 编码包 #{{ currentIndex + 1 }}（已发 {{ currentIndex + 1 }} 个，接收集齐 {{ totalChunks }} 符号即完成）
               </span>
+              <span v-else-if="isFeedback">
+                已确认 {{ feedbackAcked }} / {{ totalChunks }}；当前二维码 #{{ currentIndex + 1 }}
+              </span>
               <span v-else>当前分片：{{ currentIndex + 1 }} / {{ totalChunks }}</span>
               <span :class="{ blink: playing }">{{ playing ? "● 播放中" : "○ 已暂停" }}</span>
             </div>
             <p class="tip">
               将此二维码动画展示给接收方摄像头。
               <template v-if="isFountain">喷泉码模式下编码包无限循环且自带冗余，丢几帧也能还原，接收方集齐即自动完成。</template>
+              <template v-else-if="isFeedback">文件内容仍通过二维码传输；直连通道只回传已收分片编号，发送方会跳过已确认分片。</template>
               <template v-else>二维码循环播放，接收方可随时开始扫描。</template>
               点太细扫不到时可调小「每片数据量」或点「全屏」放大。
             </p>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="pairingVisible" class="feedback-overlay">
+      <div class="feedback-dialog">
+        <h2>建立局域网反馈连接</h2>
+        <p>请在手机接收器开启摄像头并扫描连接二维码。手机显示应答二维码后，让电脑摄像头对准它。</p>
+        <div class="feedback-pairing-content">
+          <div class="feedback-offer">
+            <canvas ref="pairingCanvasRef" width="440" height="440"></canvas>
+            <span>连接二维码 {{ feedbackOfferFrameCount > 1 ? `${feedbackOfferFrameIndex + 1} / ${feedbackOfferFrameCount}` : "" }}</span>
+          </div>
+          <div class="feedback-answer">
+            <video ref="pairingVideoRef" autoplay playsinline muted></video>
+            <span>电脑摄像头正在等待手机应答二维码</span>
+          </div>
+        </div>
+        <p class="feedback-status">{{ feedbackStatus }}</p>
+        <div class="row">
+          <button
+            v-if="!feedbackConnecting"
+            class="btn btn-primary"
+            @click="connectFeedback"
+          >
+            重试配对
+          </button>
+          <button class="btn btn-ghost" @click="cancelFeedback">取消</button>
         </div>
       </div>
     </div>
@@ -527,6 +891,79 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   color: #fca5a5;
   font-size: 13px;
+}
+.feedback-status {
+  margin: 10px 0 0;
+  color: #a4abc0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.feedback-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9998;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.94);
+}
+.feedback-dialog {
+  width: min(900px, 100%);
+  text-align: center;
+  color: #e6e8f0;
+}
+.feedback-dialog h2 {
+  margin: 0 0 10px;
+}
+.feedback-dialog p {
+  color: #a4abc0;
+  line-height: 1.6;
+}
+.feedback-pairing-content {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 28px;
+  margin: 18px 0;
+}
+.feedback-offer,
+.feedback-answer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: #a4abc0;
+  font-size: 13px;
+}
+.feedback-offer canvas {
+  width: min(42vw, 440px);
+  height: min(42vw, 440px);
+  padding: 10px;
+  border-radius: 10px;
+  background: #fff;
+  image-rendering: pixelated;
+}
+.feedback-answer video {
+  width: min(42vw, 440px);
+  aspect-ratio: 4 / 3;
+  border-radius: 10px;
+  background: #000;
+  object-fit: cover;
+}
+.feedback-dialog .row {
+  justify-content: center;
+}
+@media (max-width: 700px) {
+  .feedback-pairing-content {
+    flex-direction: column;
+    gap: 16px;
+  }
+  .feedback-offer canvas,
+  .feedback-answer video {
+    width: min(70vw, 300px);
+    height: auto;
+  }
 }
 
 /* 全屏播放 */

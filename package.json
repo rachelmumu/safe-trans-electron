@@ -9,6 +9,7 @@
     "dev:vite": "vite",
     "dev:electron": "wait-on tcp:1420 && cross-env NODE_ENV=development electron .",
     "build": "vue-tsc --noEmit && vite build",
+    "build:mobile-qr": "esbuild node_modules/qrcode/lib/browser.js --bundle --minify --format=iife --global-name=QRCode --outfile=docs/qrcode.min.js",
     "start": "electron .",
     "pack:win": "npm run build && electron-builder --win",
     "pack:mac": "npm run build && electron-builder --mac"
