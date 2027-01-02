@@ -7,7 +7,7 @@ import {
   base64ToBytes,
   parseMetaPayload,
 } from "../protocol/packet";
-import { formatBytes } from "../store/transfer";
+import { formatBytes, formatDuration } from "../store/transfer";
 
 const videoRef = ref<HTMLVideoElement | null>(null);
 
@@ -26,19 +26,62 @@ const scanCount = ref(0);
 const failCount = ref(0);
 const lastSeen = ref(-1);
 const lastLen = ref(0);
+const elapsedSeconds = ref(0);
 
 const scanner = new QRScanner();
 const received = new Set<number>();
 // 喷泉码：每个 v2 包的 seed 唯一，按文本内容去重（避免同一帧重复处理）
 const seenTexts = new Set<string>();
 let writing = false;
+let transferStartedAt: number | null = null;
+let elapsedTimer: number | null = null;
 
 const progress = computed(() =>
   totalChunks.value ? (receivedCount.value / totalChunks.value) * 100 : 0
 );
+const averageSpeed = computed(() => {
+  if (!fileSize.value || elapsedSeconds.value <= 0) return 0;
+  return (fileSize.value * Math.min(progress.value / 100, 1)) / elapsedSeconds.value;
+});
+const remainingTime = computed(() => {
+  if (done.value) return "0 秒";
+  if (!fileSize.value || averageSpeed.value <= 0) return "计算中…";
+  const remainingBytes = fileSize.value * (1 - Math.min(progress.value / 100, 1));
+  return formatDuration(Math.ceil(remainingBytes / averageSpeed.value));
+});
+
+function updateElapsedTime(): void {
+  if (transferStartedAt !== null) {
+    elapsedSeconds.value = Math.floor(
+      (performance.now() - transferStartedAt) / 1000
+    );
+  }
+}
+
+function startTransferClock(): void {
+  if (transferStartedAt !== null) return;
+  transferStartedAt = performance.now();
+  updateElapsedTime();
+  elapsedTimer = window.setInterval(updateElapsedTime, 1000);
+}
+
+function stopTransferClock(): void {
+  updateElapsedTime();
+  if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+}
+
+function resetTransferClock(): void {
+  stopTransferClock();
+  transferStartedAt = null;
+  elapsedSeconds.value = 0;
+}
 
 async function startScan() {
   errorMsg.value = "";
+  resetTransferClock();
   done.value = false;
   savedPath.value = "";
   received.clear();
@@ -101,6 +144,7 @@ async function onResult(text: string) {
     receivedCount.value = count;
     if (rfn) fileName.value = rfn;
     if (typeof rfs === "number") fileSize.value = rfs;
+    startTransferClock();
     // 普通模式 chunk 0 兜底：主进程未返回文件名时本地解析即时显示
     if (!pkt.fountain && !rfn && pkt.chunkIndex === 0) {
       const meta = parseMetaPayload(pkt.payload);
@@ -111,6 +155,7 @@ async function onResult(text: string) {
     }
     if (isDone) {
       done.value = true;
+      stopTransferClock();
       pause();
       await finishSave();
     }
@@ -140,6 +185,7 @@ async function finishSave() {
 
 function reset() {
   pause();
+  resetTransferClock();
   if (receiveId.value) {
     api.releaseReceive(receiveId.value);
   }
@@ -161,6 +207,7 @@ function reset() {
 
 onBeforeUnmount(() => {
   pause();
+  resetTransferClock();
   if (receiveId.value) api.releaseReceive(receiveId.value);
 });
 </script>
@@ -216,6 +263,12 @@ onBeforeUnmount(() => {
             </div>
             <div class="progress-bar">
               <div class="progress-fill" :style="{ width: progress + '%' }"></div>
+            </div>
+            <div class="transfer-metrics">
+              <div><span>总大小</span><strong>{{ fileSize ? formatBytes(fileSize) : "等待元数据" }}</strong></div>
+              <div><span>平均速度</span><strong>{{ averageSpeed > 0 ? `${formatBytes(averageSpeed)}/秒` : "计算中…" }}</strong></div>
+              <div><span>已执行</span><strong>{{ formatDuration(elapsedSeconds) }}</strong></div>
+              <div><span>预计剩余</span><strong>{{ remainingTime }}</strong></div>
             </div>
             <div class="file-line">
               <span class="lbl">百分比</span>
@@ -351,6 +404,26 @@ onBeforeUnmount(() => {
   height: 100%;
   background: linear-gradient(90deg, #4ade80, #4f8cff);
   transition: width 0.3s;
+}
+.transfer-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  margin: 8px 0;
+  font-size: 12px;
+}
+.transfer-metrics div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.transfer-metrics span {
+  color: #8a90a3;
+}
+.transfer-metrics strong {
+  color: #e6e8ec;
+  font-weight: 500;
+  text-align: right;
 }
 .done-box {
   margin-top: 16px;

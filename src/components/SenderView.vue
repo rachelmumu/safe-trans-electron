@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { api } from "../api";
 import { renderQRCode } from "../qr/generator";
 import { QRScanner } from "../qr/decoder";
+import { base64ToBytes, decodePacket } from "../protocol/packet";
 import {
   SignalAssembler,
   createSignalFrames,
@@ -43,6 +44,8 @@ const feedbackAcked = ref(0);
 const feedbackStatus = ref("");
 const feedbackOfferFrameIndex = ref(0);
 const feedbackOfferFrameCount = ref(0);
+const elapsedSeconds = ref(0);
+const emittedPayloadBytes = ref(0);
 
 // 手机接收器地址（二维码扫码打开，需 HTTPS；可编辑并存 localStorage）
 const receiverCanvasRef = ref<HTMLCanvasElement | null>(null);
@@ -53,6 +56,9 @@ const receiverUrl = ref(
 );
 
 let timer: number | null = null;
+let elapsedTimer: number | null = null;
+let elapsedBeforeStartMs = 0;
+let activeStartedAt: number | null = null;
 let busy = false;
 let feedbackOfferTimer: number | null = null;
 let feedbackPeer: RTCPeerConnection | null = null;
@@ -87,25 +93,85 @@ const eta = computed(() => {
   }
   return formatDuration(estimateSeconds(totalChunks.value, fps.value));
 });
+const averageSpeed = computed(() => {
+  if (elapsedSeconds.value <= 0) return 0;
+  const measuredBytes = isFeedback.value
+    ? (fileSize.value * feedbackAcked.value) / Math.max(totalChunks.value, 1)
+    : emittedPayloadBytes.value;
+  return measuredBytes / elapsedSeconds.value;
+});
+const remainingTime = computed(() => {
+  if (isFountain.value) return "无法预估（喷泉码）";
+  if (!isFeedback.value) {
+    const remainingChunks = Math.max(
+      0,
+      totalChunks.value - currentIndex.value - 1
+    );
+    return formatDuration(Math.ceil(remainingChunks / Math.max(fps.value, 1)));
+  }
+  if (!feedbackConnected.value) return "等待连接";
+  if (feedbackAcked.value >= totalChunks.value) return "0 秒";
+  if (averageSpeed.value <= 0) return "计算中…";
+  const remainingBytes =
+    fileSize.value * (1 - feedbackAcked.value / Math.max(totalChunks.value, 1));
+  return formatDuration(Math.ceil(remainingBytes / averageSpeed.value));
+});
 
-async function renderCurrent() {
-  if (!manifestId.value) return;
+function updateElapsedTime(): void {
+  const activeMs =
+    elapsedBeforeStartMs +
+    (activeStartedAt === null ? 0 : performance.now() - activeStartedAt);
+  elapsedSeconds.value = Math.floor(activeMs / 1000);
+}
+
+function startElapsedTimer(): void {
+  if (activeStartedAt !== null) return;
+  activeStartedAt = performance.now();
+  updateElapsedTime();
+  elapsedTimer = window.setInterval(updateElapsedTime, 1000);
+}
+
+function stopElapsedTimer(): void {
+  if (activeStartedAt !== null) {
+    elapsedBeforeStartMs += performance.now() - activeStartedAt;
+    activeStartedAt = null;
+  }
+  if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+  updateElapsedTime();
+}
+
+function resetTransferMetrics(): void {
+  stopElapsedTimer();
+  elapsedBeforeStartMs = 0;
+  elapsedSeconds.value = 0;
+  emittedPayloadBytes.value = 0;
+}
+
+async function renderCurrent(): Promise<number | null> {
+  if (!manifestId.value) return null;
   try {
     const b64 = await api.getSendChunk(manifestId.value, currentIndex.value);
+    const packet = decodePacket(base64ToBytes(b64));
     if (fullscreen.value && fsCanvasRef.value) {
       const px = Math.min(window.innerWidth, window.innerHeight) - 80;
       await renderQRCode(fsCanvasRef.value, b64, Math.max(420, px));
     } else if (canvasRef.value) {
       await renderQRCode(canvasRef.value, b64, 380);
     }
+    return packet?.payload.length ?? null;
   } catch (e) {
     console.error(e);
     errorMsg.value = "渲染分片 #" + currentIndex.value + " 失败：" + String(e);
+    return null;
   }
 }
 
 async function doPrepare(path: string) {
   cancelFeedback();
+  resetTransferMetrics();
   if (manifestId.value) {
     api.releaseSend(manifestId.value);
     manifestId.value = "";
@@ -166,7 +232,8 @@ async function tick() {
   } else {
     currentIndex.value = (currentIndex.value + 1) % totalChunks.value;
   }
-  await renderCurrent();
+  const payloadBytes = await renderCurrent();
+  if (payloadBytes !== null) emittedPayloadBytes.value += payloadBytes;
   busy = false;
 }
 
@@ -183,6 +250,7 @@ function startPlayback() {
   if (playing.value || totalChunks.value === 0) return;
   if (isFeedback.value && feedbackAcked.value >= totalChunks.value) return;
   playing.value = true;
+  startElapsedTimer();
   timer = window.setInterval(tick, Math.max(40, Math.round(1000 / fps.value)));
 }
 
@@ -455,6 +523,7 @@ async function connectFeedback(): Promise<void> {
 }
 function pause() {
   playing.value = false;
+  stopElapsedTimer();
   if (timer) {
     clearInterval(timer);
     timer = null;
@@ -496,6 +565,7 @@ function onKeydown(e: KeyboardEvent) {
 
 function reset() {
   pause();
+  resetTransferMetrics();
   cancelFeedback();
   if (manifestId.value) {
     api.releaseSend(manifestId.value);
@@ -652,6 +722,18 @@ onBeforeUnmount(() => {
           <div v-if="fileName" class="qr-status">
             <div class="progress-bar">
               <div class="progress-fill" :style="{ width: progress + '%' }"></div>
+            </div>
+            <div class="transfer-metrics">
+              <span><strong>总大小</strong>{{ formatBytes(fileSize) }}</span>
+              <span>
+                <strong>{{ isFeedback ? "接收均速" : "二维码输出均速" }}</strong>
+                {{ formatBytes(averageSpeed) }}/秒
+              </span>
+              <span><strong>已执行</strong>{{ formatDuration(elapsedSeconds) }}</span>
+              <span>
+                <strong>{{ !isFeedback && !isFountain ? "本轮剩余" : "预计剩余" }}</strong>
+                {{ remainingTime }}
+              </span>
             </div>
             <div class="qr-meta">
               <span v-if="isFountain">
@@ -875,6 +957,23 @@ onBeforeUnmount(() => {
   height: 100%;
   background: linear-gradient(90deg, #4f8cff, #6f5cff);
   transition: width 0.2s;
+}
+.transfer-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  margin: 10px 0;
+  color: #a4abc0;
+  font-size: 12px;
+}
+.transfer-metrics span {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.transfer-metrics strong {
+  color: #6b7180;
+  font-weight: 400;
 }
 .qr-meta {
   display: flex;

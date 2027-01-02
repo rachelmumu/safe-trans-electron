@@ -69,6 +69,16 @@
   .panel .meta { display: flex; justify-content: space-between; font-size: 12px; color: #a4abc0; margin-bottom: 8px; }
   .pbar { height: 10px; background: rgba(255,255,255,0.08); border-radius: 6px; overflow: hidden; }
   .pfill { height: 100%; width: 0%; background: linear-gradient(90deg, #4f8cff, #6f5cff); transition: width 0.25s; }
+  .transfer-metrics {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px 12px;
+    margin-top: 8px;
+    color: #a4abc0;
+    font-size: 11px;
+  }
+  .transfer-metrics span { display: flex; justify-content: space-between; gap: 6px; }
+  .transfer-metrics b { color: #e6e8f0; font-weight: 500; text-align: right; }
   .status-line { margin-top: 8px; font-size: 12px; color: #8b90a5; min-height: 16px; }
   .debug-line { margin-top: 4px; font-size: 11px; color: #6b7180; min-height: 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .debug-line.fail { color: #fca5a5; }
@@ -120,6 +130,12 @@
       <span id="pctText">0%</span>
     </div>
     <div class="pbar"><div class="pfill" id="pfill"></div></div>
+    <div class="transfer-metrics">
+      <span>总大小<b id="metricSize">等待元数据</b></span>
+      <span>平均速度<b id="metricSpeed">计算中…</b></span>
+      <span>已执行<b id="metricElapsed">0 秒</b></span>
+      <span>预计剩余<b id="metricEta">计算中…</b></span>
+    </div>
     <div class="status-line" id="statusLine">将发送方二维码对准取景框</div>
     <div class="debug-line" id="debugLine">扫描 0 · 失败 0 · 最近 #-</div>
   </div>
@@ -825,6 +841,7 @@ function cancelFeedbackPairing() {
 }
 
 function resetSession() {
+  resetTransferClock();
   session = null;
   finishing = false;
   scanCount = 0;
@@ -842,6 +859,7 @@ function resetSession() {
 }
 
 function newSession(mode, total, flags) {
+  resetTransferClock();
   session = {
     mode,
     total,
@@ -893,6 +911,7 @@ function onPacket(pkt) {
       session.decoder = new FountainDecoder(session.total, pkt.payload.length);
     }
     session.decoder.feed(pkt.seed, pkt.payload);
+    startTransferClock();
     updateProgress();
     if (!finishing && session.decoder.done) {
       finishing = true;
@@ -914,6 +933,7 @@ function onPacket(pkt) {
       session.sha256 = meta.sha256;
       session.compressedSize = meta.compressedSize;
     }
+    startTransferClock();
     updateProgress();
     return;
   }
@@ -924,6 +944,7 @@ function onPacket(pkt) {
   }
   if (session.chunks.has(pkt.index)) return; // 去重
   session.chunks.set(pkt.index, pkt.payload);
+  startTransferClock();
   session.compressed = (pkt.flags & FLAG_COMPRESSED) !== 0;
   if (pkt.index === 0) {
     const meta = parseMeta(pkt.payload);
@@ -1010,6 +1031,59 @@ const canvas = document.createElement("canvas");
 const ctx = canvas.getContext("2d", { willReadFrequently: true });
 let scanRaf = null;
 let scanning = false;
+let transferStartedAt = null;
+let transferElapsedSeconds = 0;
+let transferClockTimer = null;
+
+function formatElapsed(seconds) {
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  if (minutes < 60) return `${minutes} 分 ${remainder} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+function updateTransferMetrics(got, total) {
+  if (transferStartedAt !== null) {
+    transferElapsedSeconds = Math.floor((performance.now() - transferStartedAt) / 1000);
+  }
+  const size = session.fileSize || 0;
+  const fraction = total ? Math.min(got / total, 1) : 0;
+  const rate = transferElapsedSeconds > 0 && size > 0
+    ? (size * fraction) / transferElapsedSeconds
+    : 0;
+  $("metricSize").textContent = size ? fmtBytes(size) : "等待元数据";
+  $("metricSpeed").textContent = rate > 0 ? fmtBytes(rate) + "/秒" : "计算中…";
+  $("metricElapsed").textContent = formatElapsed(transferElapsedSeconds);
+  $("metricEta").textContent = !size
+    ? "等待元数据"
+    : fraction >= 1
+      ? "0 秒"
+      : rate > 0
+        ? formatElapsed(Math.ceil((size * (1 - fraction)) / rate))
+        : "计算中…";
+}
+
+function startTransferClock() {
+  if (transferStartedAt !== null) return;
+  transferStartedAt = performance.now();
+  transferClockTimer = setInterval(() => {
+    if (session) updateProgress();
+  }, 1000);
+}
+
+function resetTransferClock() {
+  if (transferClockTimer !== null) {
+    clearInterval(transferClockTimer);
+    transferClockTimer = null;
+  }
+  transferStartedAt = null;
+  transferElapsedSeconds = 0;
+  $("metricSize").textContent = "等待元数据";
+  $("metricSpeed").textContent = "计算中…";
+  $("metricElapsed").textContent = "0 秒";
+  $("metricEta").textContent = "计算中…";
+}
 
 function updateProgress() {
   if (!session) return;
@@ -1024,6 +1098,16 @@ function updateProgress() {
   $("countText").textContent = got + " / " + total;
   $("pctText").textContent = pct + "%";
   $("pfill").style.width = pct + "%";
+  updateTransferMetrics(got, total);
+  if (got >= total && transferClockTimer !== null) {
+    clearInterval(transferClockTimer);
+    transferClockTimer = null;
+    transferElapsedSeconds = transferStartedAt === null
+      ? transferElapsedSeconds
+      : Math.floor((performance.now() - transferStartedAt) / 1000);
+    transferStartedAt = null;
+    updateTransferMetrics(got, total);
+  }
 }
 
 function setStatus(t) { $("statusLine").textContent = t; }
