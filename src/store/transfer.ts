@@ -1,17 +1,25 @@
 import { reactive } from "vue";
 
 export type Mode = "select" | "send" | "receive";
+export type TransferMode = "normal" | "fountain" | "feedback";
 
 interface TransferState {
   mode: Mode;
+  /** 传输模式：普通 / 喷泉码 / 反向反馈，收发两端需保持一致 */
+  transferMode: TransferMode;
 }
 
 export const state = reactive<TransferState>({
   mode: "select",
+  transferMode: "normal",
 });
 
 export function setMode(mode: Mode) {
   state.mode = mode;
+}
+
+export function setTransferMode(mode: TransferMode) {
+  state.transferMode = mode;
 }
 
 export function formatBytes(bytes: number): string {

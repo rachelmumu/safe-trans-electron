@@ -1,11 +1,50 @@
 <script setup lang="ts">
-import { setMode } from "../store/transfer";
+import { state, setMode, setTransferMode, type TransferMode } from "../store/transfer";
+
+const modes: { key: TransferMode; name: string; desc: string; icon: string }[] = [
+  {
+    key: "normal",
+    name: "普通模式",
+    desc: "逐个播放文件分片，接收方集齐即完成。最稳，适合近距离稳定扫描。",
+    icon: "📄",
+  },
+  {
+    key: "fountain",
+    name: "喷泉码",
+    desc: "编码包无限循环播放，自带抗丢包冗余，适合大文件或扫描不稳的场景。",
+    icon: "⛲",
+  },
+  {
+    key: "feedback",
+    name: "反向反馈",
+    desc: "接收方实时回传缺失位图，发送方只播缺失分片，速度最快。需两端在同一网络。",
+    icon: "🔁",
+  },
+];
 </script>
 
 <template>
   <div class="select">
     <h1 class="title">选择传输模式</h1>
     <p class="subtitle">通过动态二维码在设备间安全传输文件，支持最大 500MB</p>
+
+    <div class="mode-picker">
+      <div class="picker-label">第一步：选择传输模式（收发两端请保持一致）</div>
+      <div class="picker-cards">
+        <div
+          v-for="m in modes"
+          :key="m.key"
+          class="picker-card"
+          :class="{ active: state.transferMode === m.key }"
+          @click="setTransferMode(m.key)"
+        >
+          <div class="picker-icon">{{ m.icon }}</div>
+          <div class="picker-name">{{ m.name }}</div>
+          <div class="picker-desc">{{ m.desc }}</div>
+        </div>
+      </div>
+    </div>
+
     <div class="cards">
       <div class="card mode-card" @click="setMode('send')">
         <div class="icon send">📤</div>
@@ -43,7 +82,56 @@ import { setMode } from "../store/transfer";
 .subtitle {
   text-align: center;
   color: #8a90a3;
-  margin: 0 0 40px;
+  margin: 0 0 24px;
+}
+.mode-picker {
+  margin-bottom: 36px;
+}
+.picker-label {
+  text-align: center;
+  color: #a4abc0;
+  font-size: 14px;
+  margin-bottom: 14px;
+}
+.picker-cards {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+}
+.picker-card {
+  padding: 20px 18px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  cursor: pointer;
+  transition: transform 0.2s, border-color 0.2s, background 0.2s;
+}
+.picker-card:hover {
+  transform: translateY(-3px);
+  border-color: rgba(79, 140, 255, 0.4);
+}
+.picker-card.active {
+  border-color: #4f8cff;
+  background: rgba(79, 140, 255, 0.12);
+  box-shadow: 0 0 0 1px rgba(79, 140, 255, 0.4), 0 8px 24px rgba(79, 140, 255, 0.15);
+}
+.picker-icon {
+  font-size: 30px;
+  margin-bottom: 10px;
+}
+.picker-name {
+  font-weight: 700;
+  font-size: 16px;
+  margin-bottom: 6px;
+  color: #e6e8f0;
+}
+.picker-card.active .picker-name {
+  color: #8db8ff;
+}
+.picker-desc {
+  font-size: 12px;
+  color: #8a90a3;
+  line-height: 1.6;
 }
 .cards {
   display: grid;

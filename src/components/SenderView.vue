@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { api } from "../api";
 import { renderQRCode } from "../qr/generator";
 import {
+  state,
   formatBytes,
   estimateSeconds,
   formatDuration,
@@ -24,6 +25,7 @@ const payloadSize = ref(1500);
 const preparing = ref(false);
 const fullscreen = ref(false);
 const errorMsg = ref("");
+const sendMode = ref<"normal" | "fountain" | "feedback">("normal");
 
 // 手机接收器地址（二维码扫码打开，需 HTTPS；可编辑并存 localStorage）
 const receiverCanvasRef = ref<HTMLCanvasElement | null>(null);
@@ -36,10 +38,20 @@ const receiverUrl = ref(
 let timer: number | null = null;
 let busy = false;
 
-const progress = computed(() =>
-  totalChunks.value ? ((currentIndex.value + 1) / totalChunks.value) * 100 : 0
-);
-const eta = computed(() => formatDuration(estimateSeconds(totalChunks.value, fps.value)));
+const isFountain = computed(() => sendMode.value === "fountain");
+const progress = computed(() => {
+  if (!totalChunks.value) return 0;
+  if (isFountain.value) {
+    // 喷泉码发送方无法确知接收进度；以发送量相对 k 的软上限展示，纯装饰
+    const soft = totalChunks.value * 1.5;
+    return Math.min(100, ((currentIndex.value + 1) / soft) * 100);
+  }
+  return ((currentIndex.value + 1) / totalChunks.value) * 100;
+});
+const eta = computed(() => {
+  if (isFountain.value) return "无限循环，接收集齐即停";
+  return formatDuration(estimateSeconds(totalChunks.value, fps.value));
+});
 
 async function renderCurrent() {
   if (!manifestId.value) return;
@@ -65,13 +77,14 @@ async function doPrepare(path: string) {
   pause();
   preparing.value = true;
   try {
-    const m = await api.prepareSend(path, payloadSize.value);
+    const m = await api.prepareSend(path, payloadSize.value, state.transferMode);
     filePath.value = path;
     fileName.value = m.file_name;
     fileSize.value = m.file_size;
     compressedSize.value = m.compressed_size;
     totalChunks.value = m.total_chunks;
     manifestId.value = m.manifest_id;
+    sendMode.value = m.mode || state.transferMode;
     currentIndex.value = 0;
     await renderCurrent();
   } catch (e) {
@@ -97,7 +110,12 @@ async function onPayloadSizeChange() {
 async function tick() {
   if (busy || !playing.value || totalChunks.value === 0) return;
   busy = true;
-  currentIndex.value = (currentIndex.value + 1) % totalChunks.value;
+  if (isFountain.value) {
+    // 喷泉码：播放序号单调递增、不循环（每个 seed 生成唯一编码包）
+    currentIndex.value = currentIndex.value + 1;
+  } else {
+    currentIndex.value = (currentIndex.value + 1) % totalChunks.value;
+  }
   await renderCurrent();
   busy = false;
 }
@@ -292,11 +310,16 @@ onBeforeUnmount(() => {
               <div class="progress-fill" :style="{ width: progress + '%' }"></div>
             </div>
             <div class="qr-meta">
-              <span>当前分片：{{ currentIndex + 1 }} / {{ totalChunks }}</span>
+              <span v-if="isFountain">
+                编码包 #{{ currentIndex + 1 }}（已发 {{ currentIndex + 1 }} 个，接收集齐 {{ totalChunks }} 符号即完成）
+              </span>
+              <span v-else>当前分片：{{ currentIndex + 1 }} / {{ totalChunks }}</span>
               <span :class="{ blink: playing }">{{ playing ? "● 播放中" : "○ 已暂停" }}</span>
             </div>
             <p class="tip">
-              将此二维码动画展示给接收方摄像头。二维码循环播放，接收方可随时开始扫描。
+              将此二维码动画展示给接收方摄像头。
+              <template v-if="isFountain">喷泉码模式下编码包无限循环且自带冗余，丢几帧也能还原，接收方集齐即自动完成。</template>
+              <template v-else>二维码循环播放，接收方可随时开始扫描。</template>
               点太细扫不到时可调小「每片数据量」或点「全屏」放大。
             </p>
           </div>
@@ -309,7 +332,8 @@ onBeforeUnmount(() => {
       <div class="fs-stage">
         <canvas ref="fsCanvasRef"></canvas>
         <div class="fs-info">
-          <span>分片 {{ currentIndex + 1 }} / {{ totalChunks }}</span>
+          <span v-if="isFountain">编码包 #{{ currentIndex + 1 }}</span>
+          <span v-else>分片 {{ currentIndex + 1 }} / {{ totalChunks }}</span>
           <span :class="{ blink: playing }">{{ playing ? "● 播放中" : "○ 已暂停" }}</span>
         </div>
       </div>

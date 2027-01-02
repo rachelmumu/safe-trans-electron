@@ -29,6 +29,8 @@ const lastLen = ref(0);
 
 const scanner = new QRScanner();
 const received = new Set<number>();
+// 喷泉码：每个 v2 包的 seed 唯一，按文本内容去重（避免同一帧重复处理）
+const seenTexts = new Set<string>();
 let writing = false;
 
 const progress = computed(() =>
@@ -40,6 +42,7 @@ async function startScan() {
   done.value = false;
   savedPath.value = "";
   received.clear();
+  seenTexts.clear();
   receivedCount.value = 0;
   totalChunks.value = 0;
   fileName.value = "";
@@ -81,23 +84,31 @@ async function onResult(text: string) {
   }
   lastSeen.value = pkt.chunkIndex;
   if (done.value || writing) return;
-  if (received.has(pkt.chunkIndex)) return; // 去重，避免重复写盘
+  // 去重：喷泉码按文本内容（每个 v2 包 seed 唯一），普通模式按 chunkIndex
+  if (pkt.fountain) {
+    if (seenTexts.has(text)) return;
+  } else if (received.has(pkt.chunkIndex)) {
+    return;
+  }
   writing = true;
   try {
-    // 解析 chunk 0 的元数据，即时显示文件名/大小
-    if (pkt.chunkIndex === 0) {
+    const r = await api.writeReceiveChunk(receiveId.value, text);
+    const { total, count, done: isDone, fileName: rfn, fileSize: rfs } = r;
+    if (pkt.fountain) seenTexts.add(text);
+    else received.add(pkt.chunkIndex);
+    lastChunk.value = pkt.fountain ? pkt.seed ?? -1 : pkt.chunkIndex;
+    totalChunks.value = total;
+    receivedCount.value = count;
+    if (rfn) fileName.value = rfn;
+    if (typeof rfs === "number") fileSize.value = rfs;
+    // 普通模式 chunk 0 兜底：主进程未返回文件名时本地解析即时显示
+    if (!pkt.fountain && !rfn && pkt.chunkIndex === 0) {
       const meta = parseMetaPayload(pkt.payload);
       if (meta) {
         fileName.value = meta.fileName;
         fileSize.value = meta.fileSize;
       }
     }
-    const r = await api.writeReceiveChunk(receiveId.value, text);
-    const { total, count, done: isDone } = r;
-    received.add(pkt.chunkIndex);
-    lastChunk.value = pkt.chunkIndex;
-    totalChunks.value = total;
-    receivedCount.value = count;
     if (isDone) {
       done.value = true;
       pause();
@@ -135,6 +146,7 @@ function reset() {
   receiveId.value = "";
   done.value = false;
   received.clear();
+  seenTexts.clear();
   receivedCount.value = 0;
   totalChunks.value = 0;
   fileName.value = "";
